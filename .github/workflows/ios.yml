@@ -15,6 +15,15 @@ permissions:
   contents: read
 
 jobs:
+  simulator:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test playback controls and cache on iPhone simulator
+        run: bash integration/rotation/run.sh
   build:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 40
@@ -35,9 +44,6 @@ jobs:
           if ! command -v pod >/dev/null; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install cocoapods
           fi
-      - name: Test playback controls and cache on iPhone simulator
-        timeout-minutes: 12
-        run: bash integration/rotation/run.sh
       - name: Generate project and install MobileVLCKit
         run: |
           xcodegen generate
