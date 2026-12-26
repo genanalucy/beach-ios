@@ -1,0 +1,348 @@
+import Foundation
+import Observation
+
+func readableError(_ error: Error) -> String {
+    if let known = error as? BeachError { return known.message }
+    if error is DecodingError { return "无法读取返回的数据，请核对格式和版本。" }
+    if (error as? URLError)?.code == .timedOut { return "连接超时，请检查网络。" }
+    return "连接失败，请核对地址、局域网权限和服务状态。"
+}
+
+@MainActor @Observable
+final class BeachSession {
+    let id = UUID()
+    let client: Peach
+    let cache: CatalogCache
+    let queue: DailyQueue
+    let links = PlaybackLinks()
+    let videoNamespace: String
+    let videos: VideoPipeline
+    let viewing: ViewingStore
+    var viewingRevision = 0
+    var markerRevision = 0
+    var momentRevision = 0
+    private(set) var startingMark: ViewingMark?
+
+    var playerMode = PlayerMode.fullScreen
+    private(set) var playerID = UUID()
+    var playingSourceID: String?
+    var playing: Film? {
+        didSet {
+            startingMark = nil
+            guard let playing else { return }
+            // A second tap on the same film brings its existing player to the front.
+            if playing.id != oldValue?.id || (playing.explicitSource == true && playing.sourceKey != playingSourceID) {
+                playerID = UUID()
+                playingSourceID = playing.selectedSource?.id
+            }
+            playerMode = .fullScreen
+        }
+    }
+    var editingServer = false
+    var home: BeachHome?
+    var homeError: String?
+    var syncError: String?
+    var syncing = false
+    var pending = 0
+    var conflicts = 0
+    var playlists: [BeachPlaylist] = []
+    var following: BeachFollowing?
+    var revision = 0
+    var wallSeed = WallPage.randomSeed()
+    var notice: String?
+    var personalRevision = 0
+    var historyRevision: String { "\(revision)|\(personalRevision)" }
+
+    struct RecommendationChange: Equatable {
+        let id: Int
+        let hidden: Bool
+    }
+    var recommendationChange: RecommendationChange?
+
+    func setHidden(_ hidden: Bool, film: Film) async {
+        do {
+            try await client.setHidden(hidden, id: film.id)
+            recommendationChange = RecommendationChange(id: film.id, hidden: hidden)
+            if hidden {
+                home?.recommended.removeAll { $0.id == film.id }
+                if let home { await cache.writeHome(home) }
+            } else { await refresh() }
+        } catch { notice = readableError(error) }
+    }
+    private var playlistIDs: [Int: Int] = [:]
+
+    func resolvePlaylistID(_ id: Int) -> Int { playlistIDs[id] ?? id }
+
+    private var states: [Int: FilmState] = [:]
+    private var corrections: [Int: Film] = [:]
+    private var loadingHome = false
+    private var indexing: Task<Void,Never>?
+    var indexingEmby = false
+    private var selections: [Int:Film] = [:]
+    private var requestingLists = false
+    private var syncAgain = false
+    private var erased = false
+
+    init(client: Peach, namespace: String, home: BeachHome? = nil) {
+        self.client = client
+        videoNamespace = namespace
+        videos = VideoPipeline(namespace: namespace)
+        viewing = ViewingStore(namespace: namespace)
+        let catalog = CatalogCache(namespace: namespace)
+        self.cache = catalog
+        self.queue = DailyQueue(namespace: namespace, cache: catalog)
+        self.home = home
+    }
+
+    func start() async {
+        if let home {
+            await cache.writeHome(home)
+            self.home = await queue.overlay(home)
+            await synchronize()
+        } else {
+            if let cached = await cache.readHome() { home = await queue.overlay(cached) }
+            await refresh()
+        }
+        if client.emby != nil {
+            try? await loadPlaylists()
+        }
+    }
+
+    func refresh() async {
+        guard !loadingHome, !erased else { return }
+        loadingHome = true
+        defer { loadingHome = false }
+        let needsFirstPage = home == nil
+        if !needsFirstPage { await synchronize() }
+        do {
+            let fresh = try await client.home()
+            guard !erased, !Task.isCancelled else { return }
+            await cache.writeHome(fresh)
+            home = await queue.overlay(fresh)
+            homeError = nil
+            revision += 1
+            if let store = client.emby, indexing == nil {
+                indexingEmby = true
+                indexing = Task { [weak self] in
+                    defer { self?.indexing = nil; self?.indexingEmby = false }
+                    do {
+                        let changed = try await store.refreshIndex(force:false)
+                        if changed, let self, !Task.isCancelled {
+                            self.selections.removeAll()
+                            self.states.removeAll()
+                            await self.replaceHome()
+                        }
+                    } catch {
+                        if !Task.isCancelled && !(error is CancellationError) { self?.homeError = readableError(error) }
+                    }
+                }
+            }
+        } catch {
+            if !Task.isCancelled { homeError = readableError(error) }
+        }
+        if needsFirstPage { await synchronize() }
+    }
+
+    // The same title can be visible in several tabs or a pushed detail view.
+    func displayed(_ film: Film) -> Film {
+        if client.emby != nil {
+            return film.displayingEmby(corrections[film.id] ?? selections[film.id])
+        }
+        var item = corrections[film.id] ?? film
+        item.state = film.state
+        if let state = states[film.id] { item.state = film.state.merging(state) }
+        return item
+    }
+
+    func corrected(_ film: Film) async {
+        corrections[film.id] = film
+        await cache.remember(film)
+    }
+
+    func edit(_ change: DailyEdit, for film: Film, startingSource: BeachSource? = nil,
+              playbackReport: EmbyPlaybackReport? = nil) async {
+        do {
+            if let store = client.emby {
+                let current = displayed(film)
+                let edited = try await store.apply(change, film: current, playbackReport: playbackReport)
+                corrections[film.id] = nil
+                selections[film.id] = edited
+                if change.field == "progress" { updateContinuing(edited) }
+                if case .feedback = change {
+                    let hidden = edited.state.feedback == "dislike"
+                    recommendationChange = RecommendationChange(id: edited.id, hidden: hidden)
+                    if hidden { home?.recommended.removeAll { $0.id == film.id } }
+                }
+                personalRevision += 1
+                if let source = startingSource, case .progress(let position, let duration, _, _, _) = change {
+                    await store.begin(source, position: position, paused: position >= duration, playbackReport: playbackReport)
+                }
+                await synchronize()
+                return
+            }
+            let edited = try await queue.enqueue(change, for: displayed(film))
+            states[film.id] = edited.state
+            if change.field == "progress" { updateContinuing(edited) }
+            await synchronize()
+            if case .feedback = change {
+                let hidden = displayed(edited).state.feedback == "dislike"
+                recommendationChange = RecommendationChange(id: film.id, hidden: hidden)
+                if hidden {
+                    home?.recommended.removeAll { $0.id == film.id }
+                    if let home { await cache.writeHome(home) }
+                }
+            }
+        } catch { notice = readableError(error) }
+    }
+
+    private func updateContinuing(_ film: Film) {
+        guard var current = home else { return }
+        current.continuing.removeAll { $0.id == film.id }
+        if film.state.resume != nil { current.continuing.insert(film, at: 0) }
+        home = current
+    }
+
+    func synchronize() async {
+        guard !erased else { return }
+        guard !syncing else { syncAgain = true; return }
+        syncing = true
+        defer { syncing = false }
+        repeat {
+            syncAgain = false
+            pending = await queue.count
+            if let store = client.emby {
+                do {
+                    let before = await store.pendingCount
+                    let count = try await store.flush()
+                    conflicts += count
+                    if count > 0 { selections.removeAll(); await replaceHome() }
+                    if before > 0 { syncError = nil }
+                } catch { syncError = readableError(error) }
+                pending += await store.pendingCount
+                if await queue.count == 0 { continue }
+            }
+            guard pending > 0 else { syncError = nil; continue }
+            do {
+                let result = try await queue.sync(using: client)
+                playlistIDs.merge(result.playlistIDs) { _, new in new }
+                personalRevision += 1
+                pending = result.pending + (await client.emby?.pendingCount ?? 0)
+                conflicts += result.conflicts
+                for (id, state) in result.states {
+                    states[id] = state
+                    if let film = home?.continuing.first(where: { $0.id == id }) {
+                        updateContinuing(displayed(film))
+                    }
+                }
+                playlists = await queue.playlists()
+                syncError = result.errorMessage
+            } catch {
+                pending = await queue.count
+                syncError = readableError(error)
+            }
+        } while syncAgain && !erased
+    }
+
+    func loadPlaylists() async throws {
+        guard !requestingLists else { return }
+        requestingLists = true
+        defer { requestingLists = false }
+        playlists = await queue.playlists()
+        playlists = try await queue.refreshPlaylists(using: client)
+    }
+
+    func save(_ playlist: BeachPlaylist, delete: Bool = false) async throws {
+        playlists = try await queue.savePlaylist(playlist, delete: delete)
+        Task { await synchronize() }
+    }
+
+    func refreshFollows() async throws {
+        following = try await client.following()
+    }
+
+    func toggleFollow(_ kind: String, _ name: String) async throws {
+        guard let following else { return }
+        let followed = following.items.contains { $0.kind == kind && $0.name == name }
+        try await client.follow(kind: kind, name: name, following: !followed)
+        try await refreshFollows()
+    }
+
+    func erase() async {
+        erased = true
+        await viewing.invalidate()
+        indexing?.cancel()
+        await videos.cancel()
+        try? await VideoDisk.shared.clear(namespace: videoNamespace)
+        UserDefaults.standard.removeObject(forKey: VideoPreferences.librariesKey(namespace: videoNamespace))
+        await links.clear()
+        await queue.clear()
+        await cache.clear()
+    }
+
+    func playMark(_ mark: ViewingMark) async throws {
+        var film = try await client.item(id: mark.filmID)
+        if let store = client.emby, !film.playbackSources.contains(where: { $0.id == mark.sourceID }) {
+            film = try await store.discoverSources(for: mark.filmID, matching: mark.sourceID)
+        }
+        guard let source = film.playbackSources.first(where: { $0.id == mark.sourceID }) else {
+            throw BeachError("该标记的片源已不在当前媒体库中。")
+        }
+        try Task.checkCancellation()
+        guard !erased else { throw CancellationError() }
+        playing = film.selecting(source)
+        startingMark = mark
+        playerID = UUID()
+    }
+
+    func marksChanged() {
+        markerRevision += 1
+        viewingRevision += 1
+    }
+
+    private func replaceHome() async {
+        guard !erased, let fresh = try? await client.home(), !Task.isCancelled else { return }
+        home = fresh
+        await cache.writeHome(fresh)
+        revision += 1
+    }
+
+    func reindex() async {
+        guard client.emby != nil else { return }
+        indexing?.cancel()
+        await indexing?.value
+        indexing = nil
+        home = nil
+        states.removeAll()
+        corrections.removeAll()
+        selections.removeAll()
+        await links.clear()
+        await cache.clear()
+        await refresh()
+        await indexing?.value
+        try? await loadPlaylists()
+        try? await refreshFollows()
+    }
+
+    func discoverSources(for id: Int) async throws {
+        guard let store = client.emby else { return }
+        let film = try await store.discoverSources(for: id)
+        try Task.checkCancellation()
+        selections[id] = film
+        corrections[id] = nil
+    }
+
+    func setSource(_ source: BeachSource, for film: Film) async {
+        guard let store = client.emby else { return }
+        if var item = try? await store.choose(source,id:film.id) {
+            item.sourceKey = source.id
+            item.state = item.sourceStates?[source.id] ?? item.state
+            selections[item.id] = item
+            corrections[item.id] = nil
+        }
+    }
+
+    func stopSource(_ source: BeachSource, for film: Film, position: Double,
+                    playbackReport: EmbyPlaybackReport? = nil) async {
+        await client.emby?.end(source,position:position,playbackReport:playbackReport)
+    }
+}

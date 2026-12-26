@@ -1,0 +1,12 @@
+.build/
+.swiftpm/
+build/
+Pods/
+*.xcodeproj/
+*.xcworkspace/
+*.ipa
+*.log
+.env*
+.DS_Store
+__pycache__/
+*.pyc

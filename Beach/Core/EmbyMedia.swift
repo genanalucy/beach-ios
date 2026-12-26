@@ -1,0 +1,140 @@
+import Foundation
+
+extension EmbyMovie {
+    // List, detail and PlaybackInfo can each return only part of the same item's versions.
+    mutating func includeSources(_ versions: [EmbySource]) {
+        for version in versions {
+            guard let i = sources.firstIndex(where: { $0.id == version.id }) else {
+                sources.append(version)
+                continue
+            }
+            let old = sources[i]
+            var updated = version
+            updated.name = version.name ?? old.name
+            updated.path = version.path ?? old.path
+            updated.container = version.container ?? old.container
+            updated.width = version.width ?? old.width
+            updated.height = version.height ?? old.height
+            updated.bitrate = version.bitrate ?? old.bitrate
+            updated.duration = version.duration ?? old.duration
+            updated.isRemote = version.isRemote || old.isRemote
+            sources[i] = updated
+        }
+    }
+}
+
+extension EmbyStore {
+    func previewURL(for source: BeachSource, direct: Bool) async throws -> URL {
+        guard row(for: source)?.versions.contains(where: { $0.id == source.id }) == true else {
+            throw BeachError("该片源不在当前媒体库中。")
+        }
+        if direct { return try await resolve(source, relay: false, forPlayback: false) }
+        return try api.previewURL(for: source)
+    }
+
+    func resolve(_ source: BeachSource, relay: Bool, forPlayback: Bool = true) async throws -> URL {
+        guard row(for:source) != nil else { throw BeachError("片源不在当前选库范围内") }
+        if relay { return try await api.relayURL(id:source.itemID,sourceID:source.mediaID) }
+        guard let url = try await api.directURL(id: source.itemID, sourceID: source.mediaID, forPlayback: forPlayback) else {
+            throw BeachError("Emby 未提供可用的直链，请使用自动播放。")
+        }
+        return url
+    }
+
+    func openStream(_ source: BeachSource, route: EmbyRoute, warmed: URL? = nil) async throws -> EmbyStream {
+        guard row(for: source) != nil else { throw BeachError("片源不在当前选库范围内") }
+        if route != .direct {
+            return try await api.serverStream(id: source.itemID, sourceID: source.mediaID, route: route)
+        }
+        let info = try await api.playbackInfo(id: source.itemID, sourceID: source.mediaID)
+        try Task.checkCancellation()
+        guard let selected = info.sources.first(where: { $0.id == source.mediaID }), !selected.requiresHeaders
+        else { throw BeachError("该片源需要通过 Emby 播放。") }
+        let url: URL
+        if let warmed { url = warmed }
+        else if let resolved = try await api.directURL(info: info, sourceID: source.mediaID) { url = resolved }
+        else { throw BeachError("Emby 未提供可用的直链，请使用自动播放。") }
+        return EmbyStream(url: url, route: .direct, sessionID: info.sessionID)
+    }
+
+    func detailMovie(_ item: String, refresh: Bool = false) async throws -> EmbyMovie {
+        if !refresh, let value = details[item] { return value }
+        let movie = try await api.movie(id:item)
+        guard let id = itemGroups[item], let index = groups[id]?.firstIndex(where:{ $0.movie.id == item }) else {
+            throw BeachError("影片不在当前选库范围内")
+        }
+        if details.count >= 200, let key = details.keys.first { details.removeValue(forKey:key) }
+        details[item] = movie
+        groups[id]?[index].movie.user = movie.user
+        saveIndexUser(item)
+        groups[id]?[index].movie.includeSources(movie.sources)
+        project(id)
+        return movie
+    }
+
+    func primary(_ id: Int) -> BeachSource? {
+        guard let item = cards[id] else { return nil }
+        return item.embySources?.first { $0.id == item.sourceKey }
+    }
+
+    func discoverSources(for id: Int, matching sourceID: String? = nil) async throws -> Film {
+        let item: String
+        if let sourceID {
+            // A mark can belong to a secondary library or a version only exposed by PlaybackInfo.
+            guard let row = groups[id]?.first(where: { sourceID.hasPrefix($0.movie.id + ":") }) else {
+                throw BeachError("该标记的片源已不在当前媒体库中。")
+            }
+            item = row.movie.id
+        } else {
+            guard let primary = primary(id) else { throw BeachError("影片不可用") }
+            item = primary.itemID
+        }
+        let epoch = generation
+        let info = try await api.playbackInfo(id: item, forPlayback: false)
+        try Task.checkCancellation()
+        guard epoch == generation, let index = groups[id]?.firstIndex(where: { $0.movie.id == item }) else {
+            throw CancellationError()
+        }
+        groups[id]?[index].movie.includeSources(info.sources)
+        project(id)
+        guard let film = cards[id] else { throw BeachError("影片不可用") }
+        return film
+    }
+
+    // Quick play can start from a list item without ever visiting FilmDetail.
+    func playbackFilm(_ film: Film, ask: Bool = BeachSource.shouldAsk) async -> Film {
+        guard film.explicitSource != true, film.playbackSources.count <= 1,
+              let source = primary(film.id) else { return film }
+        if cards[film.id]?.playbackSources.count == 1 {
+            _ = try? await detailMovie(source.itemID)
+        }
+        if ask, !Task.isCancelled, cards[film.id]?.playbackSources.count == 1,
+           let discovered = try? await discoverSources(for: film.id) { return discovered }
+        return cards[film.id] ?? film
+    }
+
+    func loadExtras(_ id: Int) async throws -> FilmExtras {
+        guard let source = primary(id), let indexed = row(for:source) else { throw BeachError("影片不可用") }
+        let movie = (try? await detailMovie(source.itemID)) ?? indexed.movie
+        return FilmExtras(director: movie.director, summary: movie.overview,
+                          stills: max(0, movie.backdropTags.count - 1),
+                          hasLandscape: !movie.backdropTags.isEmpty, releaseDate: movie.releaseDate,
+                          duration: movie.duration, rating: movie.rating)
+    }
+
+    func picture(_ id: Int, index: Int, sourceID: String? = nil) async throws -> Data {
+        guard let source = cards[id]?.playbackSources.first(where: { $0.id == sourceID }) ?? primary(id)
+        else { throw BeachError("图片不可用") }
+        return try await api.backdrop(id: source.itemID, index: index)
+    }
+
+    func assistant(_ fields: [String:Any], body: Data?) async throws -> Data {
+        guard !erased else { throw CancellationError() }
+        guard let body else {
+            let tasks = (try? PhoneAIStorage.read(namespace))?.flatMap { $0.provider.tasks } ?? []
+            return try jsonObject(["tasks": Array(Set(tasks + ["search","tags"]))])
+        }
+        let request = try JSONDecoder().decode(AssistantTurn.self, from: body)
+        return try await assistantReply(request)
+    }
+}

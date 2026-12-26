@@ -1,0 +1,33 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare iOS tools
+        run: |
+          xcodebuild -version
+          if ! command -v xcodegen >/dev/null; then
+            brew install xcodegen
+          fi
+          if ! command -v pod >/dev/null; then
+            brew install cocoapods
+          fi
+      - name: Archive Beach for iPhone
+        run: bash scripts/build-ipa.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Beach-unsigned
+          path: build/Beach-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7

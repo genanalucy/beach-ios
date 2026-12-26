@@ -1,0 +1,479 @@
+import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
+
+extension EmbyUserData {
+    // A last-played timestamp alone is not evidence of playback.
+    var hasHistory: Bool { played || position > 0 }
+    var historyDate: String? { hasHistory ? lastPlayed : nil }
+}
+
+func beachDigest(_ text: String) -> String {
+    #if canImport(CryptoKit)
+    SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    #else
+    // Linux fixture tests don't talk to the iOS backup service.
+    String(repeating: String(format: "%016llx", UInt64(beachID(text))), count: 4)
+    #endif
+}
+
+func beachID(_ key: String) -> Int {
+    let hash = key.utf8.reduce(UInt64(14695981039346656037)) { ($0 ^ UInt64($1)) &* 1099511628211 }
+    return Int(hash & 0x000f_ffff_ffff_ffff) + 1
+}
+
+struct EmbyPreference: Codable, Equatable {
+    var rating = 0
+    var later = false
+    var reason = ""
+    var disliked = false
+    var hidden = false
+    var watched = 0.0
+    var last: String?
+    var title: String?
+    var tags: [String]?
+    var code: String?
+}
+
+struct EmbyPersonal: Codable, Equatable {
+    var films: [Int: EmbyPreference] = [:]
+    var lists: [BeachPlaylist] = []
+    var smartLists: [SmartPlaylist]?
+    var follows: [BeachFollow] = []
+    var imported = false
+}
+
+struct SourceEdit: Codable {
+    let item: String
+    let source: String
+    let field: String
+    var before: EmbyUserData
+    var target: EmbyUserData
+    var playback: EmbyPlaybackReport?
+    var nonce = UUID()
+}
+
+struct EmbyLocal: Codable {
+    var selected: [EmbyLibrary]?
+    var personal = EmbyPersonal()
+    var pending: [SourceEdit] = []
+    var base = EmbyPersonal()
+    var version = 0
+}
+
+struct IndexedMovie: Codable {
+    var library: EmbyLibrary
+    var movie: EmbyMovie
+
+    var key: String {
+        if EmbyStore.isPart(movie) { return "item:" + movie.id }
+        let ids = movie.providerIDs
+        for kind in ["imdb","tmdb","javdb","javbus","dmm","fanza"] {
+            if let value = ids.first(where: { $0.key.lowercased() == kind })?.value,
+               !value.isEmpty, !["0","-1","unknown"].contains(value.lowercased()) {
+                return kind + ":" + value.lowercased()
+            }
+        }
+        if let code = EmbyStore.code(movie) { return "catalog:" + code }
+        // Emby's presentation key can be derived from a title. Do not merge on title.
+        return "item:" + movie.id
+    }
+
+    var versions: [BeachSource] {
+        let rows = movie.sources.isEmpty ? [EmbySource(id: movie.id)] : movie.sources
+        return rows.map { source in
+            let path = source.path ?? movie.path ?? ""
+            let label = (source.name ?? "").contains("://") ? "" : (source.name ?? "")
+            let strm = path.lowercased().hasSuffix(".strm") || movie.path?.lowercased().hasSuffix(".strm") == true
+                || source.isRemote || source.container?.lowercased() == "strm"
+            return BeachSource(id: movie.id + ":" + source.id, library: library.name, itemID: movie.id,
+                mediaID: source.id, name: label, width: source.width ?? movie.width, height: source.height ?? movie.height,
+                duration: source.duration ?? movie.duration,
+                ltx: [library.name, path, label].contains { $0.localizedCaseInsensitiveContains("ltx") },
+                strm: strm, bitrate: source.bitrate, libraryID: library.id)
+        }
+    }
+}
+
+actor EmbyStore {
+    nonisolated let account: EmbyAccount
+    nonisolated let namespace: String
+    let api: EmbyClient
+    let root: URL
+    var local: EmbyLocal
+    var groups: [Int: [IndexedMovie]] = [:]
+    var cards: [Int: Film] = [:]
+    var ordered: [Int] = []
+    var details: [String: EmbyMovie] = [:]
+    var extras: [Int: (FilmExtras, String?)] = [:]
+    var checkins: [String: EmbyPlaybackReport] = [:]
+    var searchText: [Int: String] = [:]
+    var ranking: (seed: Int, hidden: Bool, related: Int?, follows: [BeachFollow], rows: [(Int,String)])?
+    private var reconciled: Date?
+    var reviews: [String:(Int,String?)] = [:]
+    var generation = 0
+    var missingIndex = true
+    var lastIndex: Date?
+    var activeSync = false
+    var erased = false
+    var indexRevision = 0
+
+    init(account: EmbyAccount, helper: Connection? = nil, api: EmbyClient? = nil, directory: URL? = nil) {
+        self.account = account
+        self.api = api ?? EmbyClient(account: account)
+        let name = beachDigest(account.serverID + "\u{0}" + account.userID)
+        namespace = name
+        let parent = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        root = parent.appendingPathComponent("BeachEmby").appendingPathComponent(name)
+        let file = root.appendingPathComponent("account.json")
+        if let bytes = try? Data(contentsOf: file), let value = try? JSONDecoder().decode(EmbyLocal.self, from: bytes) {
+            local = value
+        } else { local = EmbyLocal() }
+    }
+
+    func save<T: Encodable>(_ value: T, _ name: String) throws {
+        guard !erased else { throw CancellationError() }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let bytes = try JSONEncoder().encode(value)
+        try bytes.write(to: root.appendingPathComponent(name), options: .atomic)
+    }
+
+    func saveLocal() throws {
+        ranking = nil
+        try save(local, "account.json")
+    }
+
+    func purge() async {
+        generation += 1
+        erased = true
+        try? FileManager.default.removeItem(at: root)
+        local = EmbyLocal()
+        rebuild([])
+    }
+
+    func selectedLibraries() -> [EmbyLibrary] { local.selected ?? [] }
+
+    private var indexFile: URL { root.appendingPathComponent("index.sqlite3") }
+    private var legacyFile: URL { root.appendingPathComponent("index.json") }
+
+    func indexCacheSection() throws -> CacheSection {
+        let size = try CacheSection.fileBytes(indexFile)
+        let legacy = try CacheSection.fileBytes(legacyFile)
+        var entries = [CacheSection.Entry]()
+        if size > 0 {
+            entries = (try? EmbyIndex(file: indexFile).entries()) ?? []
+        } else if legacy > 0, let rows = try? legacyRows() {
+            entries = rows.enumerated().map { offset, row in
+                .init(id: String(offset), title: row.movie.name, subtitle: row.library.name)
+            }
+        }
+        return CacheSection(id: .index, bytes: size + legacy, entries: entries)
+    }
+
+    private func removeIndexFiles() throws {
+        for file in [legacyFile, indexFile, root.appendingPathComponent("index.sqlite3-journal")] {
+            if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+        }
+    }
+
+    func clearIndexCache() throws {
+        // Invalidate in-flight fetches. Keep the active view usable until the next refresh.
+        generation += 1
+        lastIndex = nil
+        reconciled = nil
+        try removeIndexFiles()
+    }
+
+    func select(_ libraries: [EmbyLibrary]) throws {
+        guard !libraries.isEmpty else { throw BeachError("请至少选择一个媒体库。") }
+        var seen = Set<String>()
+        local.selected = libraries.filter { seen.insert($0.id).inserted }
+        try saveLocal()
+        generation += 1
+        rebuild([])
+        lastIndex = nil
+        reconciled = nil
+        missingIndex = true
+        try removeIndexFiles()
+    }
+
+    private func legacyRows() throws -> [IndexedMovie] {
+        let bytes = try Data(contentsOf: legacyFile, options: .mappedIfSafe)
+        let selected = Set(selectedLibraries().map(\.id))
+        return try JSONDecoder().decode([IndexedMovie].self, from: bytes).filter { selected.contains($0.library.id) }
+    }
+
+    private func restoreIndex() throws -> Bool {
+        if FileManager.default.fileExists(atPath: indexFile.path) {
+            let index = try EmbyIndex(file: indexFile)
+            if let snapshot = try index.snapshot() {
+                let selected = Set(selectedLibraries().map(\.id))
+                let rows = try index.load().filter { selected.contains($0.library.id) }
+                rebuild(rows)
+                lastIndex = snapshot.updated
+                reconciled = snapshot.reconciled
+                return true
+            }
+        }
+        guard FileManager.default.fileExists(atPath: legacyFile.path) else { return false }
+        let rows = try legacyRows()
+        try Task.checkCancellation()
+        // Keep the previous JSON usable offline even if the disk is full during migration.
+        if let index = try? EmbyIndex(file: indexFile),
+           (try? index.write(rows, replacing: true, snapshot: .init(updated: .distantPast, reconciled: nil))) != nil {
+            try? FileManager.default.removeItem(at: legacyFile)
+        }
+        rebuild(rows)
+        return true
+    }
+
+    func hydrate() async throws {
+        guard !erased else { throw CancellationError() }
+        if local.selected == nil {
+            let epoch = generation
+            let all = try await api.libraries()
+            guard epoch == generation else { throw CancellationError() }
+            guard let first = all.first(where: { $0.name.lowercased() == "mix" }) ?? all.first else {
+                throw BeachError("此账号没有可用的影片媒体库。")
+            }
+            try select([first])
+        }
+        guard missingIndex else { return }
+        let restored = (try? restoreIndex()) == true
+        try Task.checkCancellation()
+        if !restored, let first = local.selected?.first {
+            let epoch = generation
+            let page = try await api.movies(libraryID: first.id, offset: 0, limit: 100)
+            guard epoch == generation else { throw CancellationError() }
+            rebuild(page.items.map { IndexedMovie(library: first, movie: $0) })
+        }
+        missingIndex = false
+    }
+
+    func saveIndexUser(_ item: String) {
+        guard !erased, let id = itemGroups[item], let rows = groups[id],
+              FileManager.default.fileExists(atPath: indexFile.path) else { return }
+        try? EmbyIndex(file: indexFile).write(rows.filter { $0.movie.id == item }, replacing: false)
+    }
+
+    private func fetchRows(_ selections: [EmbyLibrary], since: Date?, epoch: Int) async throws -> [IndexedMovie] {
+        let changes: [EmbyClient.IndexChange?] = since == nil ? [nil] : [.metadata, .user]
+        var rows = [IndexedMovie]()
+        for library in selections {
+            var positions = [String: Int]()
+            for change in changes {
+                var start = 0
+                var seen = Set<String>()
+                while true {
+                    try Task.checkCancellation()
+                    let page = try await api.movies(libraryID: library.id, offset: start, limit: 300,
+                                                    change: change, since: since)
+                    guard generation == epoch else { throw CancellationError() }
+                    for var movie in page.items {
+                        guard seen.insert(movie.id).inserted else { continue }
+                        movie.overview = nil
+                        movie.backdropTags = Array(movie.backdropTags.prefix(1))
+                        let row = IndexedMovie(library: library, movie: movie)
+                        if let i = positions[movie.id] { rows[i] = row }
+                        else { positions[movie.id] = rows.count; rows.append(row) }
+                    }
+                    start += page.items.count
+                    guard seen.count == start, !page.items.isEmpty || start >= page.total else {
+                        throw BeachError("Emby 分页不完整，已保留上一次索引。")
+                    }
+                    if start >= page.total { break }
+                }
+            }
+        }
+        return rows
+    }
+
+    func refreshIndex(force: Bool) async throws -> Bool {
+        try await hydrate()
+        let started = Date()
+        if !force, let lastIndex, let reconciled, started >= lastIndex, started.timeIntervalSince(lastIndex) < 180,
+           started.timeIntervalSince(reconciled) < 86_400 { return false }
+        generation += 1
+        let epoch = generation
+        let available = try await api.libraries()
+        guard generation == epoch else { throw CancellationError() }
+        let selections = selectedLibraries().compactMap { choice in available.first { $0.id == choice.id } }
+        if selections.isEmpty {
+            rebuild([])
+            try clearIndexCache()
+            throw BeachError("所选媒体库不可用，请重新选择。")
+        }
+        // Overlap successive requests to cover clock skew and one-second server timestamps.
+        // A daily unfiltered pass reconciles deletes, moves and older Emby versions.
+        var since: Date?
+        if !force, let reconciled, let lastIndex, started >= lastIndex, started.timeIntervalSince(reconciled) < 86_400,
+           selections == selectedLibraries(), FileManager.default.fileExists(atPath: indexFile.path) {
+            since = lastIndex.addingTimeInterval(-60)
+        }
+        var rows: [IndexedMovie]
+        do {
+            rows = try await fetchRows(selections, since: since, epoch: epoch)
+        } catch let error as BeachError where since != nil && error.status == 400 {
+            since = nil
+            rows = try await fetchRows(selections, since: nil, epoch: epoch)
+        }
+        guard generation == epoch else { throw CancellationError() }
+        try Task.checkCancellation()
+        for i in rows.indices {
+            if let current = details[rows[i].movie.id], let time = current.user.historyDate,
+               time > (rows[i].movie.user.historyDate ?? "") { rows[i].movie.user = current.user }
+        }
+        let full = since == nil
+        let snapshot = EmbyIndex.Snapshot(updated: started, reconciled: full ? started : reconciled)
+        try EmbyIndex(file: indexFile).write(rows, replacing: full, snapshot: snapshot)
+        if full { try? FileManager.default.removeItem(at: legacyFile) }
+        lastIndex = snapshot.updated
+        reconciled = snapshot.reconciled
+        if full { rebuild(rows) }
+        else if !rows.isEmpty { merge(rows) }
+        return full || !rows.isEmpty
+    }
+
+    private func merge(_ rows: [IndexedMovie]) {
+        var changed = Set<Int>()
+        let priority = Dictionary(uniqueKeysWithValues: selectedLibraries().enumerated().map { ($1.id, $0) })
+        for row in rows {
+            let item = row.movie.id
+            if let old = itemGroups[item] {
+                groups[old]?.removeAll { $0.movie.id == item && $0.library.id == row.library.id }
+                changed.insert(old)
+            }
+            details[item] = nil
+            let id = beachID(row.key)
+            groups[id, default: []].append(row)
+            itemGroups[item] = id
+            changed.insert(id)
+        }
+        for id in changed {
+            extras[id] = nil
+            if groups[id]?.isEmpty == true {
+                groups[id] = nil
+                cards[id] = nil
+                searchText[id] = nil
+            } else {
+                groups[id]?.sort { priority[$0.library.id, default: 0] < priority[$1.library.id, default: 0] }
+                project(id)
+            }
+        }
+        sortCards()
+        indexRevision += 1
+    }
+
+    func rebuild(_ rows: [IndexedMovie]) {
+        ranking = nil
+        itemGroups.removeAll()
+        searchText.removeAll(keepingCapacity: true)
+        groups = Dictionary(grouping: rows) { beachID($0.key) }
+        cards.removeAll(keepingCapacity: true)
+        extras.removeAll()
+        details.removeAll()
+        sortCards()
+        for id in ordered { project(id) }
+        indexRevision += 1
+    }
+
+    private func sortCards() {
+        ordered = groups.keys.sorted {
+            let a = groups[$0]?.first?.movie.created ?? "", b = groups[$1]?.first?.movie.created ?? ""
+            return a == b ? $0 > $1 : a > b
+        }
+    }
+
+    func row(for source: BeachSource) -> IndexedMovie? {
+        guard let id = itemGroups[source.itemID] else { return nil }
+        return groups[id]?.first { $0.movie.id == source.itemID }
+    }
+    var itemGroups: [String: Int] = [:]
+
+    func project(_ id: Int) {
+        ranking = nil
+        guard let rows = groups[id], !rows.isEmpty else { return }
+        let pref = local.personal.films[id] ?? EmbyPreference()
+        var seen = Set<String>()
+        let sources = rows.flatMap(\.versions).filter { seen.insert($0.id).inserted }
+        guard let source = BeachSource.preferred(in: sources, last: pref.last),
+              let chosen = rows.first(where: { $0.movie.id == source.itemID }) else { return }
+        let movie = chosen.movie
+        let cover = rows.first { $0.movie.imageTag != nil }?.movie
+        var film = Film(id: id, name: movie.name, catalogTitle: pref.title ?? movie.name,
+            originalTitle: movie.originalTitle, location: "local", isStrm: source.strm,
+            duration: source.duration, coverKey: cover?.id, hasThumb: false, hasLocalPoster: false)
+        film.coverVersion = cover?.imageTag
+        film.landscapeVersion = movie.backdropTags.first
+        film.embySources = sources
+        film.sourceKey = source.id
+        film.code = pref.code ?? Self.code(movie)
+        film.width = source.width
+        film.height = source.height
+        film.performers = movie.actors.map(\.name)
+        film.tags = pref.tags ?? (movie.genres + movie.tags).reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+        film.studio = movie.studios.first?.name
+        film.series = movie.series
+        // Keep a merged card's date stable when switching playback versions.
+        film.releaseDate = rows.lazy.compactMap { $0.movie.releaseDate }.first
+            ?? rows.lazy.compactMap { $0.movie.year }.first.map(String.init)
+        var states: [String: FilmState] = [:]
+        var marked: [String] = []
+        var latest: (String, FilmState)?
+        for row in rows {
+            let mid = row.movie.id
+            itemGroups[mid] = id
+            var user = row.movie.user
+            for edit in local.pending where edit.item == mid { edit.apply(to: &user) }
+            var state = FilmState()
+            state.favorite = user.favorite
+            state.feedback = pref.disliked ? "dislike" : (user.played ? "seen" : "")
+            state.position = user.position
+            state.duration = row.movie.duration ?? row.versions.first?.duration ?? 0
+            state.leaveRatio = state.duration > 0 ? state.position / state.duration : 0
+            state.rating = pref.rating
+            state.later = pref.later
+            state.likeReason = pref.reason
+            state.playSeconds = pref.watched
+            if user.favorite || user.played {
+                let flags = [user.favorite ? "喜欢" : "", user.played ? "看过了" : ""].filter { !$0.isEmpty }
+                marked.append(row.library.name + " · " + flags.joined(separator: "、"))
+            }
+            for v in row.versions { states[v.id] = state }
+            if user.hasHistory {
+                let time = user.lastPlayed ?? ""
+                if latest == nil || time > (latest?.0 ?? "") { latest = (time, state) }
+            }
+        }
+        film.sourceStates = states
+        film.markedSources = marked
+        film.state = states[source.id] ?? FilmState()
+        if let latest {
+            film.state.position = latest.1.position
+            film.state.duration = latest.1.duration
+            film.state.leaveRatio = latest.1.leaveRatio
+        }
+        cards[id] = film
+        searchText[id] = searchable(film)
+    }
+
+    static func code(_ movie: EmbyMovie) -> String? {
+        var found = Set<String>()
+        for text in [movie.name, movie.originalTitle].compactMap({ $0 }) {
+            let string = text as NSString
+            for result in codePattern.matches(in: text, range: NSRange(location: 0, length: string.length)) {
+                let prefix = string.substring(with: result.range(at: 1)).uppercased()
+                guard !["PART","DISC","DISK","CD","DVD","HEVC","AVC","HDD","HDR","MP","VOL","EP","AAC","HD","UHD","FPS","LTX"].contains(prefix) else { continue }
+                found.insert(prefix + "-" + string.substring(with: result.range(at: 2)))
+            }
+        }
+        return found.count == 1 ? found.first : nil
+    }
+    static func isPart(_ movie: EmbyMovie) -> Bool {
+        let text = movie.name + " " + (movie.path.map { ($0 as NSString).lastPathComponent } ?? "")
+        return partPattern.firstMatch(in:text,range:NSRange(text.startIndex...,in:text)) != nil
+    }
+    private static let codePattern = try! NSRegularExpression(pattern: #"(?i)(?<![A-Z0-9])([A-Z]{2,7})[-_ ]([0-9]{3,6})(?![0-9A-Z])"#)
+    private static let partPattern = try! NSRegularExpression(pattern: #"(?i)(?<![A-Z])(?:part|disc|disk|cd|pt|vol|ep)[ ._-]*\d+|[-_]\d{3,6}[-_][1-9](?!\d)"#)
+}

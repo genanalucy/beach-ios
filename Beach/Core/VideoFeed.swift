@@ -1,0 +1,190 @@
+import Foundation
+
+struct VideoSnapshot: Equatable {
+    var ranges: [Range<Double>] = []
+    var downloaded: Int64 = 0
+
+    func ahead(position: Double, duration: Double) -> Double {
+        guard duration > 0, let range = ranges.first(where: { $0.contains(position / duration) }) else { return 0 }
+        return max(0, range.upperBound * duration - position)
+    }
+}
+
+/// VLC, the thumbnail generator and sequential prefetch share a single request
+/// per block. A seek can move the window without filling the gap it skipped.
+actor VideoFeed {
+    let total: Int64
+    let mime: String
+    let key: String
+    private let namespace: String
+    private let title: String
+    private let validator: String
+    private let disk: VideoDisk?
+    private let filmID: Int?
+    private var confirmed: Bool
+    private var staging: [Int64: Data] = [:]
+    private let http: VideoHTTP
+    private var firstBlock: Data?
+    private var closed = false
+    private var persist = true
+    private var pending: [Int64: Task<Data, Error>] = [:]
+    private var aheadTask: Task<Void, Never>?
+    private var aheadOffset: Int64?
+    private var window: Range<Int64> = 0..<0
+    private var wifiOnly = false
+    private var retryAfter = Date.distantPast
+
+    init(http: VideoHTTP, probe: VideoReply, namespace: String, source: String,
+         title: String, disk: VideoDisk? = .shared, filmID: Int? = nil) throws {
+        let bytes = probe.data
+        let type = probe.mime.lowercased()
+        guard probe.total > 0, !bytes.isEmpty, !type.contains("mpegurl"), !type.contains("dash+xml"),
+              !type.hasPrefix("text/"), !type.contains("json"), !bytes.starts(with: "#EXTM3U".utf8)
+        else { throw URLError(.unsupportedURL) }
+        if bytes.dropFirst(4).starts(with: "ftyp".utf8) { mime = "video/mp4" }
+        else if bytes.starts(with: [0x1a, 0x45, 0xdf, 0xa3]) { mime = "video/x-matroska" }
+        else { mime = type }
+        total = probe.total
+        validator = probe.validator
+        // A rotated token should reuse data. A replacement file should not.
+        key = beachDigest([source, String(probe.total), probe.validator, bytes.base64EncodedString()].joined(separator: "\n"))
+        self.title = title
+        self.namespace = namespace
+        self.disk = disk
+        self.filmID = filmID
+        confirmed = filmID == nil
+        self.http = http
+    }
+
+    func confirmPlayback() async {
+        guard let disk, !closed, !confirmed else { return }
+        confirmed = true
+        defer { staging.removeAll() }
+        for offset in staging.keys.sorted() {
+            guard persist, !closed, !Task.isCancelled, let data = staging[offset] else { break }
+            await disk.write(data, namespace: namespace, key: key, title: title, offset: offset,
+                             total: total, filmID: filmID)
+        }
+    }
+
+    func stop() {
+        closed = true
+        staging.removeAll()
+        firstBlock = nil
+        aheadTask?.cancel()
+        for task in pending.values { task.cancel() }
+        http.cancel()
+    }
+
+    func read(_ offset: Int64, speculative: Bool = false, wifiOnly: Bool = false) async throws -> Data {
+        try Task.checkCancellation()
+        guard !closed, offset >= 0, offset < total, offset % VideoDisk.chunkSize == 0 else {
+            throw URLError(.cancelled)
+        }
+        if offset == 0, let firstBlock { return firstBlock }
+        if let data = staging[offset] { return data }
+        if let existing = pending[offset] {
+            do { return try await existing.value }
+            catch {
+                // A demand read may have joined a Wi-Fi-only request as the
+                // connection changed. Retry it with normal playback permissions.
+                guard !speculative, !closed, !Task.isCancelled else { throw error }
+                return try await load(offset, wifiOnly: false)
+            }
+        }
+        let task = Task(priority: speculative ? .utility : .userInitiated) {
+            try await self.load(offset, wifiOnly: wifiOnly, speculative: speculative)
+        }
+        pending[offset] = task
+        defer { pending[offset] = nil }
+        return try await task.value
+    }
+
+    private func load(_ offset: Int64, wifiOnly: Bool, speculative: Bool = false) async throws -> Data {
+        if let data = await disk?.read(namespace: namespace, key: key, offset: offset) { return data }
+        try Task.checkCancellation()
+        let reply = try await http.get(offset: offset, length: VideoDisk.chunkSize, wifiOnly: wifiOnly)
+        try Task.checkCancellation()
+        guard !closed, reply.total == total, reply.validator == validator,
+              Int64(reply.data.count) == min(VideoDisk.chunkSize, total - offset) else {
+            throw URLError(.badServerResponse)
+        }
+        // VLC returns to the start after reading a trailing MP4 index.
+        guard let disk else {
+            if offset == 0 { firstBlock = reply.data }
+            return reply.data
+        }
+        if !confirmed {
+            // A failed launch or a detail preview must not evict the last played film.
+            // Keep the header plus two recent blocks for VLC's initial index seeks.
+            if staging.count >= 3, let victim = staging.keys.filter({ $0 != 0 }).min() {
+                staging[victim] = nil
+            }
+            staging[offset] = reply.data
+        } else if persist {
+            let saved = await disk.write(reply.data, namespace: namespace, key: key, title: title,
+                                         offset: offset, total: total, playbackWindow: window,
+                                         speculative: speculative, filmID: filmID)
+            // Storage pressure can clear mid-playback. Back off speculative
+            // reads, but keep trying to save blocks actually needed by VLC.
+            if !saved && !Task.isCancelled { retryAfter = Date().addingTimeInterval(10) }
+        }
+        return reply.data
+    }
+
+    static func readWindow(position: Double, duration: Double, total: Int64, limit: Int64) -> Range<Int64> {
+        guard duration.isFinite, duration > 0, position.isFinite, position >= 0, position < duration,
+              total > 0, limit > 0 else { return 0..<0 }
+        let chunk = VideoDisk.chunkSize
+        let cursor = Int64(min(Double(total - 1), position / duration * Double(total), Double(Int64.max / 2)))
+        let end = cursor + min(total - cursor, limit)
+        let stop = end == total ? end : end / chunk * chunk
+        return (cursor / chunk * chunk)..<stop
+    }
+
+    func sample(position: Double, duration: Double, limit: Int64, wifiOnly: Bool,
+                save: Bool = true) async -> VideoSnapshot {
+        guard let disk else { return VideoSnapshot(downloaded: http.downloaded) }
+        persist = save
+        let next = Self.readWindow(position: position, duration: duration, total: total, limit: limit)
+        if let offset = aheadOffset, !next.contains(offset) || self.wifiOnly != wifiOnly {
+            aheadTask?.cancel()
+            pending[offset]?.cancel()
+        }
+        window = next
+        self.wifiOnly = wifiOnly
+        let ranges = await disk.ranges(namespace: namespace, key: key)
+        if aheadTask == nil, confirmed, !closed, persist, Date() >= retryAfter, !window.isEmpty {
+            aheadTask = Task(priority: .utility) { await self.prefetch(ranges) }
+        }
+        let length = Double(total)
+        return VideoSnapshot(ranges: ranges.map {
+            (Double($0.lowerBound) / length)..<(Double($0.upperBound) / length)
+        }, downloaded: http.downloaded)
+    }
+
+    private func prefetch(_ cached: [Range<Int64>]) async {
+        defer { aheadTask = nil; aheadOffset = nil }
+        guard let disk else { return }
+        var cursor = window.lowerBound
+        while !closed, persist, Date() >= retryAfter, !Task.isCancelled, window.contains(cursor) {
+            if let part = cached.first(where: { $0.contains(cursor) }) {
+                cursor = part.upperBound
+                continue
+            }
+            // Demand reads always have priority over background work.
+            guard pending.isEmpty else { return }
+            guard await disk.canPrefetch(namespace: namespace, key: key, window: window,
+                                         size: min(VideoDisk.chunkSize, total - cursor)) else { return }
+            guard !closed, window.contains(cursor), !Task.isCancelled else { return }
+            aheadOffset = cursor
+            do {
+                let bytes = try await read(cursor, speculative: true, wifiOnly: wifiOnly)
+                cursor += Int64(bytes.count)
+            } catch {
+                if !Task.isCancelled { retryAfter = Date().addingTimeInterval(5) }
+                return
+            }
+        }
+    }
+}

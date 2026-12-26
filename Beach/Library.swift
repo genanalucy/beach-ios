@@ -1,0 +1,306 @@
+import Network
+import SwiftUI
+
+struct Library: View {
+    @Bindable var session: BeachSession
+    @Environment(\.scenePhase) private var phase
+    @State private var started = false
+
+    var body: some View {
+        TabView {
+            NavigationStack { NativeCatalog() }
+                .tabItem { Label("首页", systemImage: "house.fill") }
+            NavigationStack { BrowseFilms() }
+                .tabItem { Label("资料库", systemImage: "rectangle.stack.fill") }
+            NavigationStack { FollowedLibrary() }
+                .tabItem { Label("关注", systemImage: "person.2.fill") }
+            NavigationStack { PersonalLibrary() }
+                .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }
+                .badge(session.pending)
+        }
+        .accessibilityHidden(session.playing != nil && session.playerMode == .fullScreen)
+        .overlay {
+            if let film = session.playing {
+                NowPlaying(session: session, film: film)
+                    .id(session.playerID)
+            }
+        }
+        .sheet(isPresented: $session.editingServer) {
+            if let store = session.client.emby {
+                NavigationStack { EmbySettings(store: store) }
+            }
+        }
+        .onChange(of: session.playing == nil) { _, closed in
+            guard closed else { return }
+            Task {
+                guard session.playing == nil else { return }
+                await session.videos.cancel(includePreviews: false)
+                await session.links.clear()
+                await session.refresh()
+            }
+        }
+        .alert("操作未完成", isPresented: Binding(
+            get: { session.notice != nil }, set: { if !$0 { session.notice = nil } }
+        )) { Button("好", role: .cancel) {} } message: { Text(session.notice ?? "") }
+        .task {
+            guard !started else { return }
+            await session.start()
+            started = true
+        }
+        .onChange(of: phase) { previous, value in
+            if previous == .background { session.wallSeed = WallPage.randomSeed() }
+            if value == .active && started { Task { await session.refresh() } }
+        }
+        .task {
+            // Also retry on Wi-Fi/VPN changes while the app stays in front.
+            let paths = AsyncStream<Bool> { changes in
+                let monitor = NWPathMonitor()
+                monitor.pathUpdateHandler = { changes.yield($0.status == .satisfied) }
+                changes.onTermination = { _ in monitor.cancel() }
+                monitor.start(queue: DispatchQueue(label: "beach.network"))
+            }
+            var first = true
+            for await connected in paths {
+                if !first && connected && started { await session.refresh() }
+                first = false
+            }
+        }
+    }
+}
+
+private struct NowPlaying: View {
+    let session: BeachSession
+    @State private var film: Film
+    @State private var checkedSources = false
+    @StateObject private var orientation = PlayerOrientation()
+    @AppStorage("beach.play.resume") private var resume = true
+    @AppStorage("beach.ui.entry") private var entry = "landscape"
+    @State private var relay: Bool
+    @State private var mode = VideoPreferences.playbackMode()
+    @State private var selected: EmbyStream?
+    @State private var failedRoute: EmbyRoute?
+    @State private var continuation: Double?
+    @State private var activeReport: EmbyPlaybackReport?
+    @State private var allowSegments = true
+    @State private var attempt = UUID()
+    @State private var playbackID = UUID()
+    @State private var url: URL?
+    @State private var error: String?
+    @State private var chosen: BeachSource?
+    @State private var choose = false
+    @State private var activeSource: BeachSource?
+    @State private var checkIn: Task<Void, Never>?
+
+    init(session: BeachSession, film: Film) {
+        self.session = session
+        _relay = State(initialValue: VideoPreferences.startViaEmby(connected: session.client.emby != nil))
+        _film = State(initialValue: film)
+        _continuation = State(initialValue: session.startingMark?.position)
+        _chosen = State(initialValue: film.selectedSource)
+        _choose = State(initialValue: film.playbackSources.count > 1 && BeachSource.shouldAsk && film.explicitSource != true)
+    }
+
+    private var direct: Bool { !relay && (chosen != nil || film.pointer) }
+    private var canFallback: Bool {
+        guard let selected, let chosen else { return false }
+        return !EmbyPlaybackPlan(mode: mode, strm: chosen.strm, after: selected.route).routes.isEmpty
+    }
+    private var routeAction: String? {
+        if chosen != nil { return relay ? "本次使用直连" : "本次通过 Emby 播放" }
+        return direct ? "本次经 Beach 中转" : nil
+    }
+    private var item: Film { session.displayed(film.selecting(chosen)) }
+
+    var body: some View {
+        ZStack {
+            if let url {
+                PlayerView(film: item, title: film.title, url: url, isDirect: direct, mode: mode,
+                           embyRoute: selected?.route, canFallback: canFallback, onFallback: fallback,
+                           startAt: continuation ?? (resume ? (item.state.resume?.seconds ?? 0) : 0),
+                           onProgress: save, onClose: close, onRetry: retry,
+                           allowSegments: allowSegments, onBypass: bypass,
+                           routeAction: routeAction, onSwitchRoute: switchRoute, orientation: orientation,
+                           onSelect: changed, onStop: stopped)
+                    .id(attempt)
+            } else {
+                Color.black.ignoresSafeArea()
+                if let error {
+                    ContentUnavailableView {
+                        Label("无法开始播放", systemImage: "play.slash")
+                    } description: { Text(error) } actions: {
+                        Button("重试", action: retry)
+                        if let routeAction { Button(routeAction, action: switchRoute) }
+                        if chosen != nil { Button("切换片源") { choose = true } }
+                    }
+                } else if !choose {
+                    PlaybackLoading(direct: direct, stage: .resolving)
+                }
+                VStack {
+                    HStack {
+                        Button("退出播放", systemImage: "xmark", action: close)
+                            .labelStyle(.iconOnly).padding()
+                        Spacer()
+                    }
+                    Spacer()
+                }
+            }
+        }
+        .sheet(isPresented: $choose) {
+            SourceChooser(film: item, current: error == nil ? nil : chosen?.id,
+                          position: nil, cancel: {
+                choose = false
+                if error == nil { close() }
+            }) { source in
+                choose = false
+                changed(source, nil, mode)
+            }
+            .interactiveDismissDisabled()
+        }
+        .playerOrientation(orientation, entry: entry, enabled: session.playerMode == .fullScreen)
+        .onChange(of: choose) { _, presented in
+            if !presented { orientation.recheck() }
+        }
+        .task { try? await session.loadPlaylists() }
+        .task(id: attempt) {
+            guard !choose else { return }
+            if !checkedSources, let store = session.client.emby {
+                let updated = await store.playbackFilm(film)
+                guard !Task.isCancelled else { return }
+                checkedSources = true
+                film = updated
+                chosen = updated.selectedSource
+                if updated.playbackSources.count > 1 && BeachSource.shouldAsk && updated.explicitSource != true {
+                    choose = true
+                    return
+                }
+            }
+            do {
+                let client = session.client
+                let link: URL
+                if let source = chosen, let store = client.emby {
+                    let plan = EmbyPlaybackPlan(mode: mode, strm: source.strm, after: failedRoute)
+                    let next = try await plan.resolve { route in
+                        let warmed = route == .direct && allowSegments
+                            ? await session.links.warmed(item.id, sourceID: source.id) : nil
+                        return try await store.openStream(source, route: route, warmed: warmed)
+                    }
+                    try Task.checkCancellation()
+                    selected = next
+                    relay = next.route != .direct
+                    link = next.url
+                } else if session.client.emby != nil {
+                    throw BeachError("当前影片没有可用片源。")
+                } else if relay || !film.pointer {
+                    link = try await client.playback(film, viaPeach: relay)
+                } else {
+                    link = try await session.links.resolve(film.id) { try await client.playback(film) }
+                }
+                if !Task.isCancelled { url = link }
+            } catch { if !Task.isCancelled { self.error = "获取播放地址失败\n" + readableError(error) } }
+        }
+    }
+
+    private func close() { session.playing = nil }
+
+    private func switchRoute() {
+        relay.toggle()
+        if chosen != nil { mode = relay ? .relay : .direct }
+        retry()
+    }
+
+    private func retry() {
+        session.playerMode = .fullScreen
+        selected = nil
+        failedRoute = nil
+        if activeSource != nil { continuation = nil }
+        allowSegments = true
+        url = nil
+        error = nil
+        Task {
+            await session.links.clear()
+            attempt = UUID()
+        }
+    }
+
+    private func bypass() {
+        allowSegments = false
+        url = nil
+        attempt = UUID()
+    }
+
+    private func fallback(_ position: Double) {
+        guard canFallback, let selected else { return }
+        if position > 0 { continuation = position }
+        failedRoute = selected.route
+        self.selected = nil
+        allowSegments = true
+        relay = true
+        url = nil
+        error = nil
+        attempt = UUID()
+    }
+
+    private func changed(_ source: BeachSource, _ stream: EmbyStream?, _ preference: EmbyPlaybackMode) {
+        checkedSources = true
+        chosen = source
+        session.playingSourceID = source.id
+        allowSegments = true
+        playbackID = UUID()
+        mode = preference
+        selected = stream
+        failedRoute = nil
+        continuation = nil
+        relay = stream.map { $0.route != .direct } ?? (preference == .relay)
+        error = nil
+        url = stream?.url
+        if stream == nil { attempt = UUID() }
+    }
+
+    private func stopped(_ position: Double) {
+        guard let source = activeSource else { return }
+        activeSource = nil
+        let report = activeReport
+        activeReport = nil
+        let snapshot = film.selecting(source)
+        let previous = checkIn
+        checkIn = Task {
+            await previous?.value
+            await session.stopSource(source, for: snapshot, position: position, playbackReport: report)
+        }
+    }
+
+    private func save(seconds: Double, duration: Double, ended: Bool, watched: Double, seeks: Int, hours: [Date: Double]) {
+        guard duration > 0 else { return }
+        let position = ended ? duration : min(seconds, duration)
+        let snapshot = item
+        if !hours.isEmpty {
+            Task {
+                do {
+                    try await session.viewing.record(filmID: snapshot.id, title: snapshot.title,
+                                                     tags: snapshot.tags, hours: hours)
+                    session.viewingRevision += 1
+                } catch is CancellationError {} catch { session.notice = "观影统计保存失败。" }
+            }
+        }
+        let id = playbackID
+        // Only the first qualified progress sample starts an Emby session.
+        let start = activeSource == nil ? chosen : nil
+        if let start {
+            session.playingSourceID = start.id
+            activeSource = start
+            activeReport = selected?.report
+        }
+        let previous = checkIn
+        let report = activeReport
+        let task = Task {
+            await previous?.value
+            if let start {
+                await session.setSource(start, for: snapshot)
+            }
+            await session.edit(.progress(position: position, duration: duration, session: id,
+                                         watched: watched, seeks: seeks), for: snapshot, startingSource: start,
+                               playbackReport: report)
+        }
+        checkIn = task
+    }
+}
