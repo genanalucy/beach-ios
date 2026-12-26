@@ -35,7 +35,16 @@ jobs:
           if ! command -v pod >/dev/null; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install cocoapods
           fi
+      - name: Test playback controls and cache on iPhone simulator
+        timeout-minutes: 12
+        run: bash integration/rotation/run.sh
+      - name: Generate project and install MobileVLCKit
+        run: |
+          xcodegen generate
+          pod install
       - name: Archive Beach for iPhone
+        env:
+          BEACH_PROJECT_READY: "true"
         run: bash scripts/build-ipa.sh
       - uses: actions/upload-artifact@v6
         with:

@@ -7,12 +7,10 @@ if [[ "$(uname -s)" != Darwin ]]; then
   exit 1
 fi
 
-if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
-  bash integration/rotation/run.sh
+if [[ "${BEACH_PROJECT_READY:-}" != true ]]; then
+  xcodegen generate
+  pod install
 fi
-
-xcodegen generate
-pod install
 
 mkdir -p build
 stage="$(mktemp -d "$PWD/build/ipa.XXXXXXXX")"
