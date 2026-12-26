@@ -11,9 +11,6 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
   bash integration/rotation/run.sh
 fi
 
-if ! xcrun metal -v >/dev/null 2>&1; then
-  xcodebuild -downloadComponent MetalToolchain
-fi
 xcodegen generate
 pod install
 
