@@ -17,11 +17,18 @@ targets:
     dependencies:
       - package: MPVKit
         product: MPVKit
+      - sdk: CoreGraphics.framework
+      - sdk: CoreText.framework
+      - sdk: IOSurface.framework
+      - sdk: OpenGLES.framework
+      - sdk: QuartzCore.framework
+      - sdk: UIKit.framework
     sources:
       - path: Beach/MPVClient.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.beach.player.BeachMPV
+        BUILD_LIBRARY_FOR_DISTRIBUTION: YES
         GENERATE_INFOPLIST_FILE: YES
         SKIP_INSTALL: YES
         SWIFT_VERSION: "5.0"
