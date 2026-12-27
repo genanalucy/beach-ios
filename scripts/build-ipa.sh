@@ -34,6 +34,17 @@ for resource in mpv-ca.pem Anime4K_Upscale_CNN_x2_S.glsl; do
 done
 plutil -lint -- "$app/Info.plist"
 xcrun lipo "$app/Beach" -verify_arch arm64
+mpv="$app/Frameworks/BeachMPV.framework/BeachMPV"
+xcrun lipo "$mpv" -verify_arch arm64
+xcrun otool -L "$mpv" > "$stage/mpv-libraries.txt"
+xcrun nm -um "$app/Beach" > "$stage/app-imports.txt"
+if grep -F 'MobileVLCKit' "$stage/mpv-libraries.txt" ||
+   grep -E ' _(av|ff_|sws|swr|ass_|FT_)[^ ]* .*from MobileVLCKit' "$stage/app-imports.txt"; then
+  echo "MPV 与 MobileVLCKit 的媒体库未隔离" >&2
+  exit 1
+fi
+grep -Fq '(from BeachMPV)' "$stage/app-imports.txt"
+echo "已核对 MPV 与 MobileVLCKit 的链接隔离"
 mkdir "$stage/Payload"
 ditto "$app" "$stage/Payload/Beach.app"
 ditto -c -k --norsrc --keepParent "$stage/Payload" "$stage/Beach-unsigned.ipa"

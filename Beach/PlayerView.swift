@@ -1,4 +1,5 @@
 import AVFoundation
+import BeachMPV
 import MobileVLCKit
 import SwiftUI
 

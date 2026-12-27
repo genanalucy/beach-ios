@@ -24,7 +24,7 @@ plutil -insert UIDeviceFamily -json '[1]' "$app/Info.plist"
 xcrun --sdk iphonesimulator swiftc -parse-as-library -swift-version 5 \
     -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
     -target "$(uname -m)-apple-ios17.0-simulator" \
-    Beach/PlayerOrientation.swift Beach/Core/*.swift Beach/DiscoverDock.swift \
+    Beach/PlayerOrientation.swift Beach/MPVSurface.swift Beach/Core/*.swift Beach/DiscoverDock.swift \
     Beach/VideoLoopback.swift integration/rotation/LoopbackSmoke.swift \
     Beach/ScrubFrames.swift Beach/PlayerTimeline.swift integration/rotation/FrameSmoke.swift \
     integration/rotation/RotationSmoke.swift -o "$app/RotationSmoke"
@@ -37,13 +37,13 @@ device="$(xcrun simctl list devices available --json | jq -er '
      | select($version[0] >= 17)
      | .value[] | select(.name | startswith("iPhone")) | {version: $version, udid}]
     | sort_by(.version) | last | .udid')"
-echo "Testing rotation, filter panel, video loopback and scrub frames on iPhone simulator $device"
+echo "Testing MPV surface, rotation, filter panel, video loopback and scrub frames on iPhone simulator $device"
 xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$app"
 report="$(xcrun simctl get_app_container "$device" "$bundle" data)/Documents/rotation.txt"
 rm -f "$report"
 xcrun simctl launch --terminate-running-process "$device" "$bundle"
-for attempt in {1..85}; do
+for attempt in {1..180}; do
     if [[ -f "$report" ]] && grep -Eq '^(PASS|FAIL)' "$report"; then
         cat "$report"
         grep -qx PASS "$report"

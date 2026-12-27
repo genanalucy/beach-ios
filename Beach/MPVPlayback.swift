@@ -1,23 +1,11 @@
 import AVFoundation
+import BeachMPV
 import Metal
 import UIKit
 
-private final class MPVSurface: UIView {
-    override class var layerClass: AnyClass { CAMetalLayer.self }
-    var metal: CAMetalLayer { layer as! CAMetalLayer }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let scale = window?.screen.scale ?? traitCollection.displayScale
-        guard bounds.width > 0, bounds.height > 0, scale > 0 else { return }
-        metal.contentsScale = scale
-        metal.drawableSize = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
-    }
-}
-
 @MainActor
 final class MPVPlayback {
-    private let surface = MPVSurface(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+    private let surface = MPVSurface(frame: .zero)
     private let client = MPVClient()
     private let url: URL
     private var options: [String: String]
@@ -47,9 +35,6 @@ final class MPVPlayback {
         if let ca = Bundle.main.path(forResource: "mpv-ca", ofType: "pem") { options["tls-ca-file"] = ca }
         if direct { options["user-agent"] = RedirectTarget.playbackUserAgent }
         options.merge(MPVQualityOptions.current().options) { _, selected in selected }
-        surface.metal.device = MTLCreateSystemDefaultDevice()
-        surface.metal.wantsExtendedDynamicRangeContent = true
-        surface.layoutIfNeeded()
     }
 
     var view: UIView { surface }
@@ -75,12 +60,26 @@ final class MPVPlayback {
     }
 
     func start() {
-        guard !started, !stopped else { return }
+        guard !started, !stopped, !backgrounded else { return }
+        surface.whenReady { [weak self] layer in
+            self?.open(layer)
+        }
+    }
+
+    private func open(_ layer: CAMetalLayer) {
+        guard !started, !stopped, !backgrounded else { return }
         started = true
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            state.failed = true
+            onChange?()
+            return
+        }
+        layer.device = device
+        layer.wantsExtendedDynamicRangeContent = true
         options["mute"] = muted ? "yes" : "no"
         options["pause"] = wantsPlay ? "no" : "yes"
         options["speed"] = String(rate)
-        let address = Unmanaged.passUnretained(surface.metal).toOpaque()
+        let address = Unmanaged.passUnretained(layer).toOpaque()
         client.start(url: url, options: options, window: Int64(Int(bitPattern: address))) { [weak self] result in
             Task { @MainActor in
                 guard let self, !self.stopped else { return }
@@ -130,18 +129,20 @@ final class MPVPlayback {
     func background() {
         guard !backgrounded, !inPictureInPicture else { return }
         backgrounded = true
+        surface.cancelStart()
+        guard started else { return }
         client.set("vid", "no")
     }
 
     func foreground() {
+        surface.updateDrawable()
         if pipOnly {
             pipOnly = false
-            surface.setNeedsLayout()
             client.set("vo", "gpu-next")
         }
         guard backgrounded else { return }
         backgrounded = false
-        surface.setNeedsLayout()
+        guard started else { start(); return }
         client.set("vid", "auto")
     }
 
@@ -166,6 +167,7 @@ final class MPVPlayback {
     func stop() {
         guard !stopped else { return }
         stopped = true
+        surface.cancelStart()
         onChange = nil
         pip?.onStop = nil
         pip?.stop()

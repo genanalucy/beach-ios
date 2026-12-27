@@ -1,3 +1,4 @@
+import BeachMPV
 import MobileVLCKit
 import SwiftUI
 

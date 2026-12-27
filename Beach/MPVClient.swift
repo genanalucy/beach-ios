@@ -1,25 +1,28 @@
 import Foundation
-import Libmpv
+@_implementationOnly import Libmpv
 
 /// Every call into libmpv, including final teardown, lives on one worker.
 /// The UI consumes value snapshots and never waits for the media thread.
-final class MPVClient: @unchecked Sendable {
-    struct Track: Equatable, Sendable {
-        let id: Int32
-        let name: String
+public final class MPVClient: @unchecked Sendable {
+    public init() {}
+
+    public struct Track: Equatable, Sendable {
+        public let id: Int32
+        public let name: String
     }
-    struct State: Sendable {
-        var ready = false, failed = false, ended = false, seekable = false
-        var position = 0.0, duration = 0.0, buffered = 0.0, fps = 0.0
-        var width = 0, height = 0, dropped = 0, bytes: Int64 = 0
-        var frames: Int32 = 0
-        var codec: String?, hardware: String?, bitrate: Int?
-        var audio: [Track] = [], subtitles: [Track] = []
-        var aid: Int32 = -1, sid: Int32 = -1
+    public struct State: Sendable {
+        public init() {}
+        public var ready = false, failed = false, ended = false, seekable = false
+        public var position = 0.0, duration = 0.0, buffered = 0.0, fps = 0.0
+        public var width = 0, height = 0, dropped = 0, bytes: Int64 = 0
+        public var frames: Int32 = 0
+        public var codec: String?, hardware: String?, bitrate: Int?
+        public var audio: [Track] = [], subtitles: [Track] = []
+        public var aid: Int32 = -1, sid: Int32 = -1
     }
-    struct Frame: Sendable {
-        let width: Int, height: Int, stride: Int
-        let pixels: Data
+    public struct Frame: Sendable {
+        public let width: Int, height: Int, stride: Int
+        public let pixels: Data
     }
 
     private let queue = DispatchQueue(label: "app.beach.mpv", qos: .userInitiated)
@@ -32,8 +35,8 @@ final class MPVClient: @unchecked Sendable {
     private var pendingSeek: Double?
     private var videoEnabled = true
 
-    func start(url: URL, options: [String: String], window: Int64?,
-               update: @escaping @Sendable (State) -> Void) {
+    public func start(url: URL, options: [String: String], window: Int64?,
+                      update: @escaping @Sendable (State) -> Void) {
         queue.async { [self] in
             guard handle == nil, let core = mpv_create() else {
                 state.failed = true
@@ -77,7 +80,7 @@ final class MPVClient: @unchecked Sendable {
         }
     }
 
-    func set(_ property: String, _ value: String) {
+    public func set(_ property: String, _ value: String) {
         queue.async { [self] in
             guard let handle else { return }
             if property == "vid" { videoEnabled = value != "no" }
@@ -85,12 +88,12 @@ final class MPVClient: @unchecked Sendable {
         }
     }
 
-    func seek(_ seconds: Double) {
+    public func seek(_ seconds: Double) {
         guard seconds.isFinite else { return }
         queue.async { [self] in pendingSeek = max(0, seconds) }
     }
 
-    func shutdown(completion: @escaping @Sendable () -> Void = {}) {
+    public func shutdown(completion: @escaping @Sendable () -> Void = {}) {
         queue.async { [self] in
             poll?.cancel()
             poll = nil
@@ -192,7 +195,7 @@ final class MPVClient: @unchecked Sendable {
         }
     }
 
-    func snapshot() async -> Frame? {
+    public func snapshot() async -> Frame? {
         await withCheckedContinuation { result in
             queue.async { [self] in result.resume(returning: capture()) }
         }

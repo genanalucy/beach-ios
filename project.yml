@@ -9,20 +9,39 @@ options:
   deploymentTarget:
     iOS: "17.0"
 targets:
-  Beach:
-    type: application
+  # MobileVLCKit exports an older FFmpeg. Resolve libmpv's FFmpeg symbols
+  # in a separate image that never links MobileVLCKit.
+  BeachMPV:
+    type: framework
     platform: iOS
     dependencies:
       - package: MPVKit
         product: MPVKit
     sources:
+      - path: Beach/MPVClient.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.beach.player.BeachMPV
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+        SWIFT_VERSION: "5.0"
+        OTHER_LDFLAGS: "$(inherited) -ObjC"
+  Beach:
+    type: application
+    platform: iOS
+    dependencies:
+      - target: BeachMPV
+        embed: true
+    sources:
       - path: Beach
+        excludes:
+          - MPVClient.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.beach.player.beta
         MARKETING_VERSION: "1.1.0"
-        CURRENT_PROJECT_VERSION: "43"
-        BEACH_RELEASE_SUFFIX: "-beta.11"
+        CURRENT_PROJECT_VERSION: "44"
+        BEACH_RELEASE_SUFFIX: "-beta.12"
         SWIFT_OBJC_BRIDGING_HEADER: Beach/BeachSnapshot.h
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"

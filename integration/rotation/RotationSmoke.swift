@@ -21,6 +21,37 @@ private enum Check {
         try? log.write(to: output, atomically: true, encoding: .utf8)
     }
 
+    static func checkMPVSurface() -> Bool {
+        guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })?.keyWindow else { return false }
+        let surface = MPVSurface(frame: window.bounds)
+        defer { surface.removeFromSuperview() }
+        var count = 0
+        var output: CAMetalLayer?
+        surface.whenReady { layer in
+            count += 1
+            output = layer
+        }
+        surface.layoutIfNeeded()
+        guard count == 0 else { return false }
+        surface.frame = .zero
+        window.addSubview(surface)
+        guard count == 0 else { return false }
+        surface.frame = CGRect(x: 0, y: 0, width: 160, height: 90)
+        surface.setNeedsLayout()
+        surface.layoutIfNeeded()
+        guard let output, count == 1, output.superlayer === surface.layer,
+              output.delegate == nil, output.drawableSize.width == 160 * window.screen.scale else { return false }
+        surface.frame = CGRect(x: 0, y: 0, width: 90, height: 160)
+        surface.updateDrawable()
+        guard count == 1, output.drawableSize.height == 160 * window.screen.scale else { return false }
+        surface.removeFromSuperview()
+        surface.whenReady { _ in count += 1 }
+        surface.cancelStart()
+        window.addSubview(surface)
+        return count == 1
+    }
+
     static func wait(_ step: String, landscape: Bool) async -> Bool {
         var streak = 0
         var last = "no active scene"
@@ -70,7 +101,13 @@ private struct SmokeLibrary: View {
             .task {
                 guard !started else { return }
                 started = true
-                if await Check.wait("initial portrait", landscape: false) { playing = true }
+                guard await Check.wait("initial portrait", landscape: false) else { return }
+                guard Check.checkMPVSurface() else {
+                    Check.record("FAIL MPV surface startup and cancellation")
+                    return
+                }
+                Check.record("OK MPV surface startup, resize and cancellation")
+                playing = true
             }
     }
 }
