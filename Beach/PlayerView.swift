@@ -643,7 +643,7 @@ struct PlayerView: View {
         }
         .onChange(of: scrub) { _, target in
             if let target, fullScreen, previewEnabled, phase == .active, !terminal {
-                frames.request(seconds: target, duration: playback.duration)
+                frames.request(seconds: target, duration: playback.duration, waitForRest: scrubFrom != nil)
             } else {
                 frames.hide()
             }
@@ -848,9 +848,9 @@ struct PlayerView: View {
     }
 
     private func pan(_ event: PlayerPan) {
-        guard !locked, playback.ready else { return }
         switch event {
         case let .began(horizontal, brightness):
+            guard !locked, playback.ready, phase == .active else { return }
             if horizontal {
                 guard floating || gestures.horizontal, playback.seekable else { return }
                 scrubFrom = playback.position
@@ -861,6 +861,7 @@ struct PlayerView: View {
                 adjusting = Level(brightness: brightness, start: brightness ? levels.brightness : levels.volume)
             }
         case let .changed(x, y):
+            guard !locked, playback.ready, phase == .active else { return }
             if let origin = scrubFrom {
                 scrub = PlaybackGeometry.scrub(from: origin, by: x, duration: playback.duration,
                                                sensitivity: gestures.swipeSensitivity)
@@ -871,8 +872,13 @@ struct PlayerView: View {
                 let symbol = level.brightness ? "sun.max.fill" : (value == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
                 notify(symbol, "\(Int((value * 100).rounded()))%", level: value)
             }
-        case let .ended(cancelled):
-            if scrubFrom != nil { finishScrub(cancelled: cancelled) }
+        case let .ended(interrupted):
+            // A gesture can outlive the ready state or be cancelled while locking.
+            let cancelled = interrupted || locked || !playback.ready || phase != .active
+            if scrubFrom != nil {
+                finishScrub(cancelled: cancelled)
+                return
+            }
             if let level = adjusting, cancelled {
                 if level.brightness { levels.brightness = level.start } else { levels.volume = level.start }
             }

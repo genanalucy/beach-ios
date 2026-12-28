@@ -2,27 +2,63 @@ import AVFoundation
 import Combine
 import UIKit
 
-/// One generator per playing URL. Scrubbing never seeks the main player.
+/// AVFoundation setup, tolerance changes and teardown may all block on the asset.
+/// Never share an asset with a cancelled reader or touch it from the UI.
+private actor NativeScrubReader {
+    private var generator: AVAssetImageGenerator?
+    private var asset: AVURLAsset?
+    private var closed = false
+
+    func read(url: URL, direct: Bool, seconds: Double, tolerance: CMTime) async -> (CGImage, Double)? {
+        guard !closed, !Task.isCancelled else { return nil }
+        if generator == nil {
+            let options: [String: Any] = direct ? [AVURLAssetHTTPUserAgentKey: RedirectTarget.playbackUserAgent] : [:]
+            let source = AVURLAsset(url: url, options: options)
+            asset = source
+            let reader = AVAssetImageGenerator(asset: source)
+            reader.appliesPreferredTrackTransform = true
+            reader.maximumSize = CGSize(width: 384, height: 216)
+            generator = reader
+        }
+        guard let generator else { return nil }
+        generator.requestedTimeToleranceBefore = tolerance
+        generator.requestedTimeToleranceAfter = tolerance
+        guard let sample = try? await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)),
+              !closed, sample.actualTime.seconds.isFinite else { return nil }
+        return (sample.image, sample.actualTime.seconds)
+    }
+
+    func stop() {
+        closed = true
+        generator?.cancelAllCGImageGeneration()
+        generator = nil
+        asset?.cancelLoading()
+        asset = nil
+    }
+}
+
+/// Scrubbing never seeks the main player.
 @MainActor
 final class ScrubFrames: ObservableObject {
     @Published private(set) var image: UIImage?
     @Published private(set) var unavailable = false
     private(set) var displayedTime: Double?
 
-    private var asset: AVURLAsset?
-    private var generator: AVAssetImageGenerator?
-    private var fallback: VLCScrubReader?
+    private var url: URL?
+    private var native: NativeScrubReader?
+    private var fallback: MPVScrubReader?
+    private var gridFallback: VLCScrubReader?
     private var direct = false
-    private var preferVLC = false
+    private var preferFallback = false
     private var duration: Double = 0
     private var pending: Task<Void, Never>?
-    private static let cleanup = DispatchQueue(label: "app.beach.preview.cleanup", qos: .userInitiated)
     private var warmup: Task<Void, Never>?
     private var refine: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
     private var warning: AnyCancellable?
     private var target: Double?
     private var settled = false
+    private var waitForRest = false
     private var serial = 0
     private var thumbnail: ((UIImage?) -> Void)?
     private(set) var sampleTime: Double?
@@ -40,27 +76,24 @@ final class ScrubFrames: ObservableObject {
                 Task { @MainActor in
                     self?.hide()
                     self?.frames.removeAll()
-                    self?.generator = nil
+                    self?.discardNative()
                 }
             }
-    }
-
-    private var assetOptions: [String: Any] {
-        direct ? [AVURLAssetHTTPUserAgentKey: RedirectTarget.playbackUserAgent] : [:]
     }
 
     func prepare(url: URL, direct: Bool) {
         reset()
         self.direct = direct
-        preferVLC = ["mkv", "webm", "avi"].contains(url.pathExtension.lowercased())
-        // Signed CDN requests must match the User-Agent used to resolve the STRM.
-        asset = AVURLAsset(url: url, options: assetOptions)
+        preferFallback = ["mkv", "webm", "avi"].contains(url.pathExtension.lowercased())
+        self.url = url
     }
 
-    func request(seconds: Double, duration: Double) {
-        guard asset != nil, seconds.isFinite, duration.isFinite, duration > 0 else { return }
+    func request(seconds: Double, duration: Double, waitForRest: Bool = false) {
+        guard url != nil, seconds.isFinite, duration.isFinite, duration > 0 else { return }
+        let began = target == nil
         let time = min(max(0, seconds), max(0, duration - 0.05))
-        guard target != time else { return }
+        guard target != time || self.waitForRest != waitForRest else { return }
+        self.waitForRest = waitForRest
         self.duration = duration
         target = time
         settled = false
@@ -74,21 +107,27 @@ final class ScrubFrames: ObservableObject {
             frames.append(cached)
             show(cached)
         }
-        // While moving, keep at most one read in flight and coalesce all intermediate targets.
-        pump()
+        // A quick seek needs no decoder. Moving the finger does not restart this delay.
+        if began && !waitForRest {
+            warmup = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
+                guard let self, !Task.isCancelled, self.target != nil else { return }
+                self.warmup = nil
+                self.pump()
+            }
+        } else { pump() }
         refine = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
-            guard let self, self.target == time else { return }
+            guard let self, !Task.isCancelled, self.target == time else { return }
             self.settled = true
             // Never starve the first image by cancelling every time input slows.
             self.pump()
         }
     }
 
-    // A separate reader for the grid reuses the same decoder, fallback and timeout
-    // logic as scrubbing, but needs exactly one result and no refinement pass.
+    // The grid reads immediately and retains its own VLC fallback.
     func sample(seconds: Double, duration: Double, completion: @escaping (UIImage?) -> Void) {
-        guard asset != nil, pending == nil else { completion(nil); return }
+        guard url != nil, pending == nil else { completion(nil); return }
         self.duration = duration
         target = seconds
         sampleTime = nil
@@ -97,78 +136,69 @@ final class ScrubFrames: ObservableObject {
     }
 
     private func pump() {
-        guard pending == nil, let time = target, let asset else { return }
+        guard warmup == nil, pending == nil, let time = target, let url else { return }
+        // On a picture swipe, moving between targets must not start another decoder read.
+        guard thumbnail != nil || !waitForRest || settled else { return }
         if let displayedTime, abs(displayedTime - time) <= (settled ? 0.04 : 0.25) { return }
-        if preferVLC {
-            if fallback == nil, thumbnail == nil {
-                // Skip brief taps. Do not restart the delay while the finger moves.
-                guard warmup == nil else { return }
-                warmup = Task { [weak self] in
-                    do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
-                    guard let self, self.target != nil else { return }
-                    self.warmup = nil
-                    self.fallback = VLCScrubReader(url: asset.url, direct: self.direct)
-                    self.pump()
-                }
-                return
+        if preferFallback {
+            if thumbnail != nil {
+                if gridFallback == nil { gridFallback = VLCScrubReader(url: url, direct: direct) }
+            } else if fallback == nil {
+                fallback = MPVScrubReader(url: url, direct: direct)
             }
-            if fallback == nil { fallback = VLCScrubReader(url: asset.url, direct: direct) }
-        } else if generator == nil {
-            let reader = AVAssetImageGenerator(asset: asset)
-            reader.appliesPreferredTrackTransform = true
-            reader.maximumSize = CGSize(width: 384, height: 216)
-            generator = reader
+        } else if native == nil {
+            native = NativeScrubReader()
         }
         let precise = settled && thumbnail == nil
-        let useVLC = preferVLC
+        let useFallback = preferFallback
         let radius = thumbnail == nil ? min(8, max(0.5, duration / 250)) : min(2, duration / 10)
         let tolerance = precise ? CMTime.zero : CMTime(seconds: radius, preferredTimescale: 600)
-        generator?.requestedTimeToleranceBefore = tolerance
-        generator?.requestedTimeToleranceAfter = tolerance
         serial &+= 1
         let ticket = serial
-        pending = Task { [weak self, generator, fallback, duration] in
+        pending = Task { [weak self, native, fallback, gridFallback, duration, direct] in
             guard self?.serial == ticket, !Task.isCancelled else { return }
             let result: Frame?
-            if useVLC {
-                if let picture = await fallback?.image(seconds: time, duration: duration), let cg = picture.cgImage {
+            if useFallback {
+                let picture: UIImage?
+                if let gridFallback {
+                    picture = await gridFallback.image(seconds: time, duration: duration)
+                } else {
+                    picture = await fallback?.image(seconds: time, duration: duration)
+                }
+                if let picture, let cg = picture.cgImage {
                     result = Frame(time: time, image: picture, cost: cg.bytesPerRow * cg.height)
                 } else { result = nil }
-            } else if let generator,
-                      let sample = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)),
-                      sample.actualTime.seconds.isFinite {
-                let cg = sample.image
-                result = Frame(time: sample.actualTime.seconds, image: UIImage(cgImage: cg),
+            } else if let (cg, actual) = await native?.read(url: url, direct: direct, seconds: time, tolerance: tolerance) {
+                result = Frame(time: actual, image: UIImage(cgImage: cg),
                                cost: cg.bytesPerRow * cg.height)
             } else { result = nil }
             guard let self, !Task.isCancelled, self.serial == ticket else { return }
-            self.complete(result, time: time, precise: precise, usedVLC: useVLC)
+            self.complete(result, time: time, precise: precise, usedFallback: useFallback)
         }
-        let limit = useVLC ? 6 : (thumbnail == nil ? 3 : 7)
+        let limit = useFallback ? 6 : (thumbnail == nil ? 3 : 7)
         timeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(limit)) } catch { return }
             guard let self, self.serial == ticket else { return }
             self.cancelRead()
-            self.complete(nil, time: time, precise: precise, usedVLC: useVLC)
+            self.complete(nil, time: time, precise: precise, usedFallback: useFallback)
         }
     }
 
-    private func complete(_ frame: Frame?, time: Double, precise: Bool, usedVLC: Bool) {
+    private func complete(_ frame: Frame?, time: Double, precise: Bool, usedFallback: Bool) {
         timeout?.cancel()
         timeout = nil
         pending = nil
         guard let latest = target else { return }
         if let completion = thumbnail {
-            if frame == nil && !usedVLC {
-                generator = nil
-                preferVLC = true
+            if frame == nil && !usedFallback {
+                discardNative()
+                preferFallback = true
                 pump()
                 return
             }
             // One timeout must not force the rest of the grid through a failing decoder.
-            if frame == nil && usedVLC {
-                preferVLC = false
-                if let url = asset?.url { asset = AVURLAsset(url: url, options: assetOptions) }
+            if frame == nil && usedFallback {
+                preferFallback = false
             }
             sampleTime = frame?.time
             thumbnail = nil
@@ -180,14 +210,15 @@ final class ScrubFrames: ObservableObject {
             remember(frame)
             let previousError = displayedTime.map { abs($0 - latest) } ?? .infinity
             if abs(frame.time - latest) <= previousError { show(frame) }
-        } else if !usedVLC && (image == nil || !precise) {
-            preferVLC = true
+        } else if !usedFallback && (image == nil || !precise) {
+            discardNative()
+            preferFallback = true
             pump()
             return
         } else if time == latest {
             unavailable = image == nil
         }
-        if time != latest || (!precise && settled && !usedVLC) { pump() }
+        if time != latest || (!precise && settled && !usedFallback) { pump() }
     }
 
     private func show(_ frame: Frame) {
@@ -205,26 +236,28 @@ final class ScrubFrames: ObservableObject {
         }
     }
 
+    private func discardNative() {
+        guard let native else { return }
+        self.native = nil
+        Task.detached(priority: .userInitiated) { await native.stop() }
+    }
+
     private func cancelRead() {
         serial &+= 1
         warmup?.cancel()
         warmup = nil
         timeout?.cancel()
         timeout = nil
-        if let pending, let generator, !preferVLC {
-            // Cancellation can synchronously run AVFoundation handlers. Never
-            // reuse this generator for the next gesture after handing it off.
-            self.generator = nil
-            Self.cleanup.async {
-                pending.cancel()
-                generator.cancelAllCGImageGeneration()
-            }
-        } else {
-            pending?.cancel()
+        if let pending {
+            if !preferFallback { discardNative() }
+            // AVFoundation may synchronously run a cancellation handler.
+            Task.detached(priority: .userInitiated) { pending.cancel() }
         }
         pending = nil
         fallback?.stop()
         fallback = nil
+        gridFallback?.stop()
+        gridFallback = nil
     }
 
     func hide() {
@@ -243,9 +276,8 @@ final class ScrubFrames: ObservableObject {
     func reset() {
         hide()
         frames.removeAll()
-        generator = nil
-        if let asset { Self.cleanup.async { asset.cancelLoading() } }
-        asset = nil
+        discardNative()
+        url = nil
     }
 }
 

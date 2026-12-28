@@ -6,8 +6,21 @@ import UIKit
 // exercised by the full app build, so it must not supply any test images here.
 @MainActor
 final class VLCScrubReader {
-    init(url: URL, direct: Bool) {}
+    static var opens = 0
+    init(url: URL, direct: Bool) { Self.opens += 1 }
     func image(seconds: Double, duration: Double) async -> UIImage? { nil }
+    func stop() {}
+}
+
+@MainActor
+final class MPVScrubReader {
+    static var opens = 0
+    init(url: URL, direct: Bool) { Self.opens += 1 }
+    func image(seconds: Double, duration: Double) async -> UIImage? {
+        // A cancelled backend can still deliver its last image.
+        try? await Task.sleep(for: .milliseconds(120))
+        return UIGraphicsImageRenderer(size: CGSize(width: 32, height: 18)).image { _ in }
+    }
     func stop() {}
 }
 
@@ -25,6 +38,7 @@ enum FrameSmoke {
         case noPreviewPixels(visible: Int, hidden: Int)
         case missingTimelineHeart
         case gridRecovery
+        case fallbackLifecycle
     }
 
     static func run() async throws -> [UInt8] {
@@ -80,10 +94,43 @@ enum FrameSmoke {
         try await sampleGrid(media)
         try await gridRecovery(feed)
         try await drag(frames, feed: feed)
+        try await repeatedDrags(frames)
         await feed.stop()
         try await VideoDisk.shared.clear(namespace: "smoke")
         guard frames.image == nil else { throw Failure.staleImage }
         return samples
+    }
+
+    private static func repeatedDrags(_ frames: ScrubFrames) async throws {
+        let vlcOpens = VLCScrubReader.opens
+        let mpvOpens = MPVScrubReader.opens
+        frames.prepare(url: URL(fileURLWithPath: "/tmp/interactive.mkv"), direct: false)
+        defer { frames.reset() }
+        for tick in 0..<100 {
+            frames.request(seconds: Double(tick), duration: 180)
+            frames.hide()
+            await Task.yield()
+        }
+        try await Task.sleep(for: .milliseconds(180))
+        guard MPVScrubReader.opens == mpvOpens, frames.image == nil else { throw Failure.fallbackLifecycle }
+        for tick in 0..<20 {
+            frames.request(seconds: Double(tick), duration: 180, waitForRest: true)
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        guard MPVScrubReader.opens == mpvOpens else { throw Failure.fallbackLifecycle }
+        frames.request(seconds: 11, duration: 180, waitForRest: true)
+        for _ in 0..<80 {
+            if MPVScrubReader.opens > mpvOpens { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        frames.hide()
+        frames.request(seconds: 91, duration: 180, waitForRest: true)
+        for _ in 0..<120 {
+            if frames.displayedTime != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard VLCScrubReader.opens == vlcOpens, MPVScrubReader.opens == mpvOpens + 2,
+              frames.displayedTime == 91, frames.image != nil else { throw Failure.fallbackLifecycle }
     }
 
     private static func gridRecovery(_ feed: VideoFeed) async throws {
