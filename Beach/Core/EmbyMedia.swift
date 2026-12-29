@@ -120,6 +120,7 @@ extension EmbyStore {
         let favorite = latest.favoriteThrough >= request ? current.favorite : movie.user.favorite
         if latest.playbackThrough >= request { movie.user = current }
         movie.user.favorite = favorite
+        movie.user = preservePlayback(movie.user, item: item, current: current)
         detailReads[item]?.applied = request
         recordUserChanges(movie.user, item: item, field: nil, fromDetail: true)
         if details.count >= 200, let key = details.keys.first { details.removeValue(forKey:key) }

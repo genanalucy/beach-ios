@@ -192,12 +192,58 @@ actor EmbyStore {
         var changed: EmbyUserData?
     }
     var reportReads: [UUID: ReportRead] = [:]
+    // Between reports the index can change independently of the player.
+    // Compare only position and Played. Emby can stamp its own date and count.
+    struct ConfirmedPlayback {
+        let item: String
+        let user: EmbyUserData
+        var startPosition: Double?
+
+        func matches(_ other: EmbyUserData) -> Bool {
+            other.played == user.played && (abs(other.position - user.position) < 2 ||
+                startPosition.map { abs(other.position - $0) < 2 } == true)
+        }
+    }
+    var confirmedCheckins: [String: ConfirmedPlayback] = [:]
+
+    func preservePlayback(_ user: EmbyUserData, item: String, current: EmbyUserData) -> EmbyUserData {
+        // A stale detail response can echo the old player's position after
+        // another device has already displaced it. Still accept its favorite.
+        for (key, baseline) in confirmedCheckins where baseline.item == item {
+            let incomingDate = user.historyDate ?? ""
+            let currentDate = current.historyDate ?? ""
+            let older = !incomingDate.isEmpty && incomingDate < currentDate
+            let echo = conflictedCheckins.contains(key) && baseline.matches(user) && !baseline.matches(current)
+                && incomingDate <= max(currentDate, baseline.user.historyDate ?? "")
+            if older || echo {
+                var saved = current
+                saved.favorite = user.favorite
+                return saved
+            }
+        }
+        return user
+    }
 
     func observePlayback(_ user: EmbyUserData, item: String) {
+        var inFlight = false
         for (key, read) in reportReads where read.item == item {
+            inFlight = true
             if UserChanges(user, replacing: read.initial, field: nil).playback {
                 reportReads[key]?.changed = user
             }
+        }
+        guard !inFlight else { return }
+        for (key, baseline) in confirmedCheckins where baseline.item == item {
+            guard let playback = checkins[key], !unconfirmedCheckins.contains(key),
+                  !baseline.matches(user), conflictedCheckins.insert(key).inserted else { continue }
+            if let index = local.pending.firstIndex(where: {
+                $0.item == item && $0.field == "progress" && $0.playback == playback
+            }) {
+                local.pending.remove(at: index)
+                try? saveLocal()
+                if let id = itemGroups[item] { project(id) }
+            }
+            if let id = itemGroups[item] { reconciledFilmIDs.insert(id) }
         }
     }
 
@@ -249,6 +295,7 @@ actor EmbyStore {
         generation += 1
         erased = true
         checkins.removeAll()
+        confirmedCheckins.removeAll()
         queuedStarts.removeAll()
         finishedCheckins.removeAll()
         unconfirmedCheckins.removeAll()
@@ -450,6 +497,9 @@ actor EmbyStore {
             let older = (current.historyDate ?? "") > (incoming.historyDate ?? "")
             if fields?.playback == true || (older && !cleared) { rows[i].movie.user = current }
             rows[i].movie.user.favorite = fields?.favorite == true ? current.favorite : incoming.favorite
+            if !conflictedCheckins.isEmpty {
+                rows[i].movie.user = preservePlayback(rows[i].movie.user, item: item, current: current)
+            }
         }
         if selections.count > 1 { reconcileLibraries(in: &rows, full: full) }
         let snapshot = EmbyIndex.Snapshot(updated: started, reconciled: full ? started : reconciled)
@@ -459,8 +509,9 @@ actor EmbyStore {
         reconciled = snapshot.reconciled
         if full { rebuild(rows) }
         else if !rows.isEmpty { merge(rows) }
-        for read in reportReads.values {
-            if let user = indexedUser(read.item) { observePlayback(user, item: read.item) }
+        let observedItems = Set(reportReads.values.map(\.item)).union(confirmedCheckins.values.map(\.item))
+        for item in observedItems {
+            if let user = indexedUser(item) { observePlayback(user, item: item) }
         }
         return full || !rows.isEmpty
     }

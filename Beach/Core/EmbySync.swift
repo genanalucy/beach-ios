@@ -32,6 +32,7 @@ extension EmbyStore {
             finishedCheckins[source.id, default: []].insert(previous.sessionID)
         }
         checkins[source.id] = playback
+        confirmedCheckins[source.id] = nil
         conflictedCheckins.remove(source.id)
         unconfirmedCheckins.insert(source.id)
         let change = local.pending.first {
@@ -59,7 +60,13 @@ extension EmbyStore {
             try await api.report(id:source.itemID,sourceID:source.mediaID,playback:playback,
                                  position:position,paused:paused,event:.start)
             if let change, try await recheckReport(change, initial: initial)?.conflict == true { return true }
-            if checkins[source.id] == playback { unconfirmedCheckins.remove(source.id) }
+            if checkins[source.id] == playback {
+                unconfirmedCheckins.remove(source.id)
+                if let initial {
+                    confirmedCheckins[source.id] = ConfirmedPlayback(item: source.itemID, user: initial,
+                                                                    startPosition: position)
+                }
+            }
             return false
         }
         starting[source.itemID] = (playback, task)
@@ -91,10 +98,14 @@ extension EmbyStore {
         guard !erased, let playback = checkins[source.id], playbackReport == nil || playbackReport == playback,
               position.isFinite, position >= 0, position < 1e11 else { return nil }
         checkins[source.id] = nil
+        confirmedCheckins[source.id] = nil
         queuedStarts[source.id] = nil
         finishedCheckins[source.id, default: []].insert(playback.sessionID)
         let unconfirmed = unconfirmedCheckins.remove(source.id) != nil
-        guard conflictedCheckins.remove(source.id) == nil else { return nil }
+        if conflictedCheckins.remove(source.id) != nil {
+            guard let id = itemGroups[source.itemID], reconciledFilmIDs.contains(id) else { return nil }
+            return Task { true }
+        }
         let start = starting[source.itemID]
         let previous = start?.playback == playback ? start?.task :
             (progressReport?.playback == playback ? progressReport?.task : nil)
@@ -518,6 +529,12 @@ extension EmbyStore {
     }
 
     private func acknowledge(_ change: SourceEdit, user: EmbyUserData, refresh: Bool, accepted: Bool = true) throws {
+        if accepted, change.field == "progress" || change.isManualPlaybackEdit {
+            let key = change.item + ":" + change.source
+            if let playback = change.playback, checkins[key] == playback {
+                confirmedCheckins[key] = ConfirmedPlayback(item: change.item, user: user)
+            }
+        }
         commit(user, item: change.item, field: change.field)
         // A queued seen toggle must compare with our own successful stop or
         // progress, without adopting another device's conflicting position.
