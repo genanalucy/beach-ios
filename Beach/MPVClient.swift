@@ -32,7 +32,7 @@ public final class MPVClient: @unchecked Sendable {
     private var refreshTracks = true
     private var lastStats = Date.distantPast
     private var lastTraffic = ProcessInfo.processInfo.systemUptime
-    private var pendingSeek: Double?
+    private var pendingSeek: (seconds: Double, keyframes: Bool)?
     private var videoEnabled = true
 
     public func start(url: URL, options: [String: String], window: Int64?,
@@ -88,9 +88,9 @@ public final class MPVClient: @unchecked Sendable {
         }
     }
 
-    public func seek(_ seconds: Double) {
+    public func seek(_ seconds: Double, keyframes: Bool = false) {
         guard seconds.isFinite else { return }
-        queue.async { [self] in pendingSeek = max(0, seconds) }
+        queue.async { [self] in pendingSeek = (max(0, seconds), keyframes) }
     }
 
     /// Only withdraw a seek that the poller has not sent to libmpv yet.
@@ -149,9 +149,9 @@ public final class MPVClient: @unchecked Sendable {
             }
         }
         guard state.ready, !state.failed, !state.ended else { return }
-        if let seconds = pendingSeek {
+        if let seek = pendingSeek {
             pendingSeek = nil
-            _ = command(["seek", String(seconds), "absolute+exact"])
+            _ = command(["seek", String(seek.seconds), seek.keyframes ? "absolute+keyframes" : "absolute+exact"])
             return
         }
         state.ended = string("eof-reached") == "yes"

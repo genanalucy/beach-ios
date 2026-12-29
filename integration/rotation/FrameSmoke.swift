@@ -15,11 +15,16 @@ final class VLCScrubReader {
 @MainActor
 final class MPVScrubReader {
     static var opens = 0
+    static var modes = [Bool]()
+    static var failKeyframe = false
     init(url: URL, direct: Bool) { Self.opens += 1 }
-    func image(seconds: Double, duration: Double) async -> UIImage? {
+    func image(seconds: Double, duration: Double, keyframes: Bool) async -> (UIImage, Double)? {
+        Self.modes.append(keyframes)
         // A cancelled backend can still deliver its last image.
         try? await Task.sleep(for: .milliseconds(120))
-        return UIGraphicsImageRenderer(size: CGSize(width: 32, height: 18)).image { _ in }
+        if keyframes && Self.failKeyframe { return nil }
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 18)).image { _ in }
+        return (image, keyframes ? floor(seconds / 8) * 8 : seconds)
     }
     func stop() {}
 }
@@ -95,6 +100,7 @@ enum FrameSmoke {
         try await gridRecovery(feed)
         try await drag(frames, feed: feed)
         try await repeatedDrags(frames)
+        try await fallbackAccuracy(frames)
         await feed.stop()
         try await VideoDisk.shared.clear(namespace: "smoke")
         guard frames.image == nil else { throw Failure.staleImage }
@@ -102,6 +108,7 @@ enum FrameSmoke {
     }
 
     private static func repeatedDrags(_ frames: ScrubFrames) async throws {
+        MPVScrubReader.modes.removeAll()
         let vlcOpens = VLCScrubReader.opens
         let mpvOpens = MPVScrubReader.opens
         frames.prepare(url: URL(fileURLWithPath: "/tmp/interactive.mkv"), direct: false)
@@ -130,7 +137,52 @@ enum FrameSmoke {
             try await Task.sleep(for: .milliseconds(20))
         }
         guard VLCScrubReader.opens == vlcOpens, MPVScrubReader.opens == mpvOpens + 2,
+              !MPVScrubReader.modes.contains(true),
               frames.displayedTime == 91, frames.image != nil else { throw Failure.fallbackLifecycle }
+    }
+
+    private static func fallbackAccuracy(_ frames: ScrubFrames) async throws {
+        let url = URL(fileURLWithPath: "/tmp/interactive.mkv")
+        defer {
+            frames.reset()
+            MPVScrubReader.failKeyframe = false
+        }
+        for (target, fail) in [(13.0, false), (13.0, true), (8.033, false)] {
+            frames.prepare(url: url, direct: false)
+            MPVScrubReader.modes.removeAll()
+            MPVScrubReader.failKeyframe = fail
+            frames.request(seconds: 11, duration: 180)
+            frames.request(seconds: target, duration: 180)
+            // The first read starts at 140 ms and finishes after the 160 ms settle timer.
+            for _ in 0..<100 {
+                if MPVScrubReader.modes.count >= 2 { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            guard MPVScrubReader.modes == [true, false],
+                  fail || (frames.displayedTime == 8 && frames.showingKeyframe) else { throw Failure.fallbackLifecycle }
+            for _ in 0..<100 {
+                if frames.displayedTime == target { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            guard frames.displayedTime == target, !frames.showingKeyframe,
+                  !frames.unavailable, MPVScrubReader.modes == [true, false] else { throw Failure.fallbackLifecycle }
+            frames.hide()
+            if target == 13 && !fail {
+                frames.request(seconds: 8, duration: 180)
+                guard frames.displayedTime == 8, frames.image != nil else { throw Failure.notCached }
+            }
+        }
+        for duration in [20.0, 180.0] {
+            frames.prepare(url: url, direct: false)
+            MPVScrubReader.modes.removeAll()
+            if duration < 30 { frames.request(seconds: 11, duration: duration) }
+            frames.request(seconds: 13, duration: duration)
+            for _ in 0..<100 {
+                if frames.displayedTime == 13 { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            guard frames.displayedTime == 13, MPVScrubReader.modes == [false] else { throw Failure.fallbackLifecycle }
+        }
     }
 
     private static func gridRecovery(_ feed: VideoFeed) async throws {

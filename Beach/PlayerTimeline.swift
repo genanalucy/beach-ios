@@ -169,7 +169,7 @@ struct ScrubPreview: View {
                 Color.black
                 if let image = frames.image {
                     Image(uiImage: image).resizable().scaledToFit()
-                    if let shown = frames.displayedTime, abs(shown - target) > 1 {
+                    if let shown = frames.displayedTime, frames.showingKeyframe || abs(shown - target) > 1 {
                         HStack(spacing: 4) {
                             Image(systemName: "film")
                             Text(PlaybackGeometry.timestamp(shown))

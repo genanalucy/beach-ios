@@ -22,7 +22,7 @@ final class MPVScrubReader {
 
     deinit { client?.shutdown() }
 
-    private func options(at target: Double) -> [String: String] {
+    private func options(at target: Double, keyframes: Bool) -> [String: String] {
         var options = [
             "config": "no", "idle": "yes", "keep-open": "yes", "pause": "yes",
             "start": String(target), "vo": "null", "ao": "null", "hwdec": "no",
@@ -33,25 +33,26 @@ final class MPVScrubReader {
             "cache": "no", "demuxer-readahead-secs": "0", "demuxer-max-bytes": "4MiB",
             "demuxer-max-back-bytes": "0",
         ]
+        if keyframes { options["hr-seek"] = "no" }
         if let ca = Bundle.main.path(forResource: "mpv-ca", ofType: "pem") { options["tls-ca-file"] = ca }
         if direct { options["user-agent"] = RedirectTarget.playbackUserAgent }
         return options
     }
 
     #if canImport(UIKit)
-    func image(seconds: Double, duration: Double) async -> UIImage? {
-        guard let frame = await frame(seconds: seconds, duration: duration),
+    func image(seconds: Double, duration: Double, keyframes: Bool) async -> (UIImage, Double)? {
+        guard let (frame, time) = await frame(seconds: seconds, duration: duration, keyframes: keyframes),
               let provider = CGDataProvider(data: frame.pixels as CFData) else { return nil }
         let flags = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
         guard let image = CGImage(width: frame.width, height: frame.height, bitsPerComponent: 8,
                                   bitsPerPixel: 32, bytesPerRow: frame.stride, space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGBitmapInfo(rawValue: flags), provider: provider, decode: nil,
                                   shouldInterpolate: true, intent: .defaultIntent) else { return nil }
-        return UIImage(cgImage: image)
+        return (UIImage(cgImage: image), time)
     }
     #endif
 
-    func frame(seconds: Double, duration: Double) async -> MPVClient.Frame? {
+    func frame(seconds: Double, duration: Double, keyframes: Bool = false) async -> (MPVClient.Frame, Double)? {
         guard seconds.isFinite, duration.isFinite, duration > 0, !Task.isCancelled else { return nil }
         let target = min(max(0, seconds), max(0, duration - 0.1))
         serial &+= 1
@@ -63,11 +64,11 @@ final class MPVScrubReader {
         let session: MPVClient
         if let client {
             session = client
-            session.seek(target)
+            session.seek(target, keyframes: keyframes)
         } else {
             session = MPVClient()
             client = session
-            session.start(url: url, options: options(at: target), window: nil) { [weak self, weak session] update in
+            session.start(url: url, options: options(at: target, keyframes: keyframes), window: nil) { [weak self, weak session] update in
                 Task { @MainActor in
                     guard let self, let session, self.client === session else { return }
                     self.state = update
@@ -80,11 +81,12 @@ final class MPVScrubReader {
             do { try await Task.sleep(for: .milliseconds(25)) } catch { return nil }
             guard serial == ticket, !Task.isCancelled, !state.failed, !state.ended else { return nil }
             // A seek acknowledgement alone can still have the previous picture attached.
-            guard state.ready, state.frames != before, abs(state.position - target) <= 0.15 else { continue }
+            let actual = state.position
+            guard state.ready, state.frames != before, keyframes || abs(actual - target) <= 0.15 else { continue }
             guard let sample = await session.snapshot(), serial == ticket, !Task.isCancelled,
                   sample.width <= 384, sample.height <= 216 else { return nil }
             captured = true
-            return sample
+            return (sample, actual)
         }
         return nil
     }

@@ -43,6 +43,7 @@ final class ScrubFrames: ObservableObject {
     @Published private(set) var image: UIImage?
     @Published private(set) var unavailable = false
     private(set) var displayedTime: Double?
+    private(set) var showingKeyframe = false
 
     private var url: URL?
     private var native: NativeScrubReader?
@@ -57,6 +58,7 @@ final class ScrubFrames: ObservableObject {
     private var timeout: Task<Void, Never>?
     private var warning: AnyCancellable?
     private var target: Double?
+    private var moved = false
     private var settled = false
     private var waitForRest = false
     private var serial = 0
@@ -67,6 +69,7 @@ final class ScrubFrames: ObservableObject {
         let time: Double
         let image: UIImage
         let cost: Int
+        var keyframe = false
     }
     private var frames: [Frame] = []
 
@@ -93,6 +96,7 @@ final class ScrubFrames: ObservableObject {
         let began = target == nil
         let time = min(max(0, seconds), max(0, duration - 0.05))
         guard target != time || self.waitForRest != waitForRest else { return }
+        moved = !began
         self.waitForRest = waitForRest
         self.duration = duration
         target = time
@@ -139,7 +143,8 @@ final class ScrubFrames: ObservableObject {
         guard warmup == nil, pending == nil, let time = target, let url else { return }
         // On a picture swipe, moving between targets must not start another decoder read.
         guard thumbnail != nil || !waitForRest || settled else { return }
-        if let displayedTime, abs(displayedTime - time) <= (settled ? 0.04 : 0.25) { return }
+        let settledTolerance = showingKeyframe ? 0.0 : 0.04
+        if let displayedTime, abs(displayedTime - time) <= (settled ? settledTolerance : 0.25) { return }
         if preferFallback {
             if thumbnail != nil {
                 if gridFallback == nil { gridFallback = VLCScrubReader(url: url, direct: direct) }
@@ -149,8 +154,9 @@ final class ScrubFrames: ObservableObject {
         } else if native == nil {
             native = NativeScrubReader()
         }
-        let precise = settled && thumbnail == nil
         let useFallback = preferFallback
+        // A stationary press and short clips need only one exact MPV read.
+        let precise = thumbnail == nil && (settled || (useFallback && (!moved || duration < 30)))
         let radius = thumbnail == nil ? min(8, max(0.5, duration / 250)) : min(2, duration / 10)
         let tolerance = precise ? CMTime.zero : CMTime(seconds: radius, preferredTimescale: 600)
         serial &+= 1
@@ -159,14 +165,13 @@ final class ScrubFrames: ObservableObject {
             guard self?.serial == ticket, !Task.isCancelled else { return }
             let result: Frame?
             if useFallback {
-                let picture: UIImage?
                 if let gridFallback {
-                    picture = await gridFallback.image(seconds: time, duration: duration)
-                } else {
-                    picture = await fallback?.image(seconds: time, duration: duration)
-                }
-                if let picture, let cg = picture.cgImage {
-                    result = Frame(time: time, image: picture, cost: cg.bytesPerRow * cg.height)
+                    if let picture = await gridFallback.image(seconds: time, duration: duration), let cg = picture.cgImage {
+                        result = Frame(time: time, image: picture, cost: cg.bytesPerRow * cg.height)
+                    } else { result = nil }
+                } else if let (picture, actual) = await fallback?.image(seconds: time, duration: duration, keyframes: !precise),
+                          let cg = picture.cgImage {
+                    result = Frame(time: actual, image: picture, cost: cg.bytesPerRow * cg.height, keyframe: !precise)
                 } else { result = nil }
             } else if let (cg, actual) = await native?.read(url: url, direct: direct, seconds: time, tolerance: tolerance) {
                 result = Frame(time: actual, image: UIImage(cgImage: cg),
@@ -209,7 +214,9 @@ final class ScrubFrames: ObservableObject {
         if let frame {
             remember(frame)
             let previousError = displayedTime.map { abs($0 - latest) } ?? .infinity
-            if abs(frame.time - latest) <= previousError { show(frame) }
+            if (precise && time == latest && showingKeyframe) || abs(frame.time - latest) <= previousError {
+                show(frame)
+            }
         } else if !usedFallback && (image == nil || !precise) {
             discardNative()
             preferFallback = true
@@ -218,11 +225,13 @@ final class ScrubFrames: ObservableObject {
         } else if time == latest {
             unavailable = image == nil
         }
-        if time != latest || (!precise && settled && !usedFallback) { pump() }
+        // A slow keyframe can arrive after the settle timer has already fired.
+        if time != latest || (!precise && settled) { pump() }
     }
 
     private func show(_ frame: Frame) {
         displayedTime = frame.time
+        showingKeyframe = frame.keyframe
         if unavailable { unavailable = false }
         image = frame.image
     }
@@ -268,6 +277,7 @@ final class ScrubFrames: ObservableObject {
         refine = nil
         image = nil
         displayedTime = nil
+        showingKeyframe = false
         target = nil
         unavailable = false
         completion?(nil)
