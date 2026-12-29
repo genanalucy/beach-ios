@@ -99,6 +99,8 @@ actor DailyQueue {
     private var records: Records
     private var unreadable: Bool
     private var active: Task<Report, Error>?
+    // Sync can acknowledge progress while another film still delays the UI report.
+    private var progressReceipts: [Int: (session: UUID, base: Int, version: Int)] = [:]
     private var generation = 0
     private var invalidated = false
     private var listRevision = 0
@@ -138,6 +140,7 @@ actor DailyQueue {
     }
 
     private func cancelSync() {
+        progressReceipts.removeAll()
         generation += 1
         active?.cancel()
         active = nil
@@ -227,7 +230,12 @@ actor DailyQueue {
         let existing = next.changes.firstIndex { $0.id == film.id && $0.edit.field == edit.field }
         // Coalescing progress ticks must never move the comparison baseline.
         let prior = existing.map { next.changes.remove(at: $0) }
-        let version = prior?.version ?? edit.version(in: film.state)
+        var version = prior?.version ?? edit.version(in: film.state)
+        if prior == nil, case .progress(_, _, let session?, _, _) = edit,
+           let receipt = progressReceipts[film.id], receipt.session == session,
+           version >= receipt.base, version < receipt.version {
+            version = receipt.version
+        }
         let merged = prior.map { edit.combining($0.edit) } ?? edit
         next.changes.append(Change(id: film.id, edit: merged, version: version))
         try persist(next)
@@ -297,6 +305,7 @@ actor DailyQueue {
     func sync(using client: Peach) async throws -> Report {
         guard !invalidated else { throw CancellationError() }
         if let active { return try await active.value }
+        progressReceipts.removeAll(keepingCapacity: true)
         let epoch = generation
         let task = Task { try await self.drain(using: client, epoch: epoch) }
         active = task
@@ -332,6 +341,7 @@ actor DailyQueue {
                 try persist(next)
                 report.conflicts += 1
                 report.states[change.id] = FilmState()
+                progressReceipts[change.id] = nil
                 await cache?.forget(id: change.id)
                 continue
             }
@@ -359,6 +369,16 @@ actor DailyQueue {
                 }
             }
             try persist(next)
+            if change.edit.field == "progress" {
+                let prior = progressReceipts.removeValue(forKey: change.id)
+                if !reply.conflict, case .progress(_, _, let session?, _, _) = change.edit {
+                    var base = change.version
+                    if let prior, prior.session == session, prior.version == change.version {
+                        base = prior.base
+                    }
+                    progressReceipts[change.id] = (session, base, reply.state.versions.progress)
+                }
+            }
             if reply.conflict { report.conflicts += 1 }
             report.states[change.id] = reply.state
             await cache?.update(id: change.id, state: reply.state)

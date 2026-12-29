@@ -344,7 +344,14 @@ actor EmbyStore {
     }
 
     // Retire this login before another store can reopen the same account files.
-    func invalidate() {
+    func invalidate(saving writes: [PlayerWrite] = []) {
+        for start in starting.values { start.task.cancel() }
+        progressReport?.task.cancel()
+        for stop in stopping.values { stop.task.cancel() }
+        for cancel in cancelMediaRequests.values { cancel() }
+        cancelMediaRequests.removeAll()
+        // Never yield between cancelling the old reports and closing this login.
+        for write in writes { _ = try? writePlayerEvent(write, localOnly: true) }
         generation += 1
         erased = true
         checkins.removeAll()
@@ -355,11 +362,6 @@ actor EmbyStore {
         conflictedCheckins.removeAll()
         viewingID = nil
         viewingItems.removeAll()
-        for start in starting.values { start.task.cancel() }
-        progressReport?.task.cancel()
-        for stop in stopping.values { stop.task.cancel() }
-        for cancel in cancelMediaRequests.values { cancel() }
-        cancelMediaRequests.removeAll()
     }
 
     func purge() async {

@@ -1,6 +1,33 @@
 import Foundation
 
 extension EmbyStore {
+    // Only this login's store can consume a player's sample. A disconnect may
+    // arrive after the write but before the UI has removed it from its queue.
+    final class PlayerWrite {
+        enum Event {
+            case progress(DailyEdit, Film, BeachSource?, EmbyPlaybackReport?)
+            case stop(BeachSource, Double, EmbyPlaybackReport?)
+        }
+        let event: Event
+        fileprivate var consumed = false
+        init(_ event: Event) { self.event = event }
+    }
+
+    func writePlayerEvent(_ write: PlayerWrite, localOnly: Bool = false) throws -> (Film?, Task<Bool, Never>?) {
+        guard !erased, !write.consumed else { return (nil, nil) }
+        write.consumed = true
+        switch write.event {
+        case let .progress(change, film, start, report):
+            if let start { _ = try choose(start, for: film) }
+            let current = try apply(change, film: film, playbackReport: report, startingSource: start,
+                                    localOnly: localOnly)
+            return (current, nil)
+        case let .stop(source, position, report):
+            let stop = enqueueEnd(source, position: position, playbackReport: report, localOnly: localOnly)
+            return (stop == nil ? nil : card(for: source), stop)
+        }
+    }
+
     var pendingCount: Int { local.pending.count }
 
     func takeReconciledFilms() -> [Film] {
@@ -25,7 +52,7 @@ extension EmbyStore {
 
     @discardableResult
     private func enqueueBegin(_ source: BeachSource, position: Double, paused: Bool,
-                              playback: EmbyPlaybackReport) -> Task<Bool, Error>? {
+                              playback: EmbyPlaybackReport, localOnly: Bool = false) -> Task<Bool, Error>? {
         guard !erased, checkins[source.id] != playback,
               finishedCheckins[source.id]?.contains(playback.sessionID) != true else { return nil }
         if let previous = checkins[source.id] {
@@ -39,6 +66,7 @@ extension EmbyStore {
         }
         conflictedCheckins.remove(source.id)
         unconfirmedCheckins.insert(source.id)
+        if localOnly { return nil }
         let change = local.pending.first {
             $0.item == source.itemID && $0.field == "progress" && $0.playback == playback &&
             $0.target.position == position
@@ -97,7 +125,7 @@ extension EmbyStore {
 
     /// Register the stop before allowing the next source to save its first sample.
     func enqueueEnd(_ source: BeachSource, position: Double,
-                    playbackReport: EmbyPlaybackReport? = nil) -> Task<Bool, Never>? {
+                    playbackReport: EmbyPlaybackReport? = nil, localOnly: Bool = false) -> Task<Bool, Never>? {
         // A delayed stop from the previous route must not end its replacement.
         guard !erased, let playback = checkins[source.id], playbackReport == nil || playbackReport == playback,
               position.isFinite, position >= 0, position < 1e11 else { return nil }
@@ -133,6 +161,7 @@ extension EmbyStore {
             try? saveLocal()
             if let id = itemGroups[source.itemID] { project(id) }
         }
+        if localOnly { return nil }
         if (unconfirmed && start?.playback != playback) || history != nil || local.pending.contains(where: {
             $0.item == source.itemID && $0.field == "played"
         }) {
@@ -186,7 +215,7 @@ extension EmbyStore {
     }
 
     func apply(_ edit: DailyEdit, film: Film, playbackReport: EmbyPlaybackReport? = nil,
-               startingSource: BeachSource? = nil) throws -> Film {
+               startingSource: BeachSource? = nil, localOnly: Bool = false) throws -> Film {
         guard !erased else { throw CancellationError() }
         // A provider correction can split a card while its player is open.
         // Follow the original item, never a different item left on the old card.
@@ -272,7 +301,8 @@ extension EmbyStore {
         try saveLocal()
         // Register the first sample before another flush can treat it as an offline stop.
         if let startingSource, let playbackReport, case .progress(_, let duration, _, _, _) = edit {
-            enqueueBegin(startingSource, position: next.position, paused: next.position >= duration, playback: playbackReport)
+            enqueueBegin(startingSource, position: next.position, paused: next.position >= duration,
+                         playback: playbackReport, localOnly: localOnly)
         }
         project(id)
         return cards[id] ?? film
@@ -307,6 +337,7 @@ extension EmbyStore {
         defer { activeSync = false }
         var conflicts = 0
         while let first = local.pending.first {
+            guard !erased else { throw CancellationError() }
             try Task.checkCancellation()
             // A pending start or stop only orders playback edits to its own item.
             let blocked = starting[first.item] != nil || stopping[first.nonce] != nil

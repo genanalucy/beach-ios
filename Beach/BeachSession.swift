@@ -19,6 +19,8 @@ final class BeachSession {
     let videos: VideoPipeline
     let viewing: ViewingStore
     @ObservationIgnored private var viewingWrite: Task<Void, Never>?
+    @ObservationIgnored private var playerWrites: [EmbyStore.PlayerWrite] = []
+    @ObservationIgnored private var dailyProgressWrite: Task<Void, Never>?
     var viewingRevision = 0
     var markerRevision = 0
     var momentRevision = 0
@@ -329,6 +331,62 @@ final class BeachSession {
         try await refreshFollows()
     }
 
+    func queueProgress(_ film: Film, start: BeachSource?, report: EmbyPlaybackReport?, id: UUID,
+                       position: Double, duration: Double, watched: Double, seeks: Int,
+                       after previous: Task<Void, Never>?) -> Task<Void, Never> {
+        guard !erased else { return previous ?? Task {} }
+        let change = DailyEdit.progress(position: position, duration: duration, session: id,
+                                        watched: watched, seeks: seeks)
+        guard client.emby != nil else {
+            // Only local writes are ordered here. A slow sync must not hold up sign-out.
+            let prior = dailyProgressWrite
+            let write = Task {
+                await prior?.value
+                do {
+                    let edited = try await queue.enqueue(change, for: displayed(film))
+                    guard !erased else { return }
+                    states[film.id] = edited.state
+                    updateContinuing(edited)
+                    Task { await synchronize() }
+                } catch { if !erased { notice = readableError(error) } }
+            }
+            dailyProgressWrite = write
+            return write
+        }
+        return queuePlayerWrite(.progress(change, film, start, report), after: previous)
+    }
+
+    func queueStop(_ source: BeachSource, position: Double, report: EmbyPlaybackReport?,
+                   after previous: Task<Void, Never>?) -> Task<Void, Never> {
+        queuePlayerWrite(.stop(source, position, report), after: previous)
+    }
+
+    private func queuePlayerWrite(_ event: EmbyStore.PlayerWrite.Event,
+                                  after previous: Task<Void, Never>?) -> Task<Void, Never> {
+        guard !erased, let store = client.emby else { return previous ?? Task {} }
+        let write = EmbyStore.PlayerWrite(event)
+        playerWrites.append(write)
+        return Task {
+            await previous?.value
+            guard !erased else { return }
+            defer { playerWrites.removeAll { $0 === write } }
+            do {
+                let (current, stop) = try await store.writePlayerEvent(write)
+                guard !erased else { return }
+                if let current {
+                    rememberSelection(current)
+                    updateContinuing(current)
+                }
+                if let stop {
+                    Task { if await stop.value { await synchronize() } }
+                } else if case .progress = event {
+                    personalRevision += 1
+                    Task { await synchronize() }
+                }
+            } catch { if !erased { notice = readableError(error) } }
+        }
+    }
+
     func recordViewing(for film: Film, hours: [Date: Double]) {
         guard !erased, !hours.isEmpty else { return }
         // Register each interval before returning to the player. Logout drains the chain.
@@ -351,11 +409,14 @@ final class BeachSession {
     }
 
     func disconnect() async {
-        await client.emby?.invalidate()
+        await client.emby?.invalidate(saving: playerWrites)
+        playerWrites.removeAll()
         await links.invalidate()
         await viewingWrite?.value
         viewingWrite = nil
         await viewing.invalidate()
+        await dailyProgressWrite?.value
+        dailyProgressWrite = nil
         await queue.invalidate()
         await cache.invalidate()
         await videos.invalidate()
@@ -363,12 +424,15 @@ final class BeachSession {
 
     func erase() async {
         retire()
+        playerWrites.removeAll()
         await links.invalidate()
         await videos.invalidate()
         await viewing.invalidate()
         try? await VideoDisk.shared.clear(namespace: videoNamespace)
         UserDefaults.standard.removeObject(forKey: VideoPreferences.librariesKey(namespace: videoNamespace))
         HomeLayout.remove(namespace: videoNamespace)
+        await dailyProgressWrite?.value
+        dailyProgressWrite = nil
         await queue.clear()
         await cache.clear()
     }
@@ -436,18 +500,6 @@ final class BeachSession {
 
     func stopSource(_ source: BeachSource, for film: Film, position: Double,
                     playbackReport: EmbyPlaybackReport? = nil) async {
-        guard !erased, let store = client.emby else { return }
-        // NowPlaying serializes local samples. Let the next source save its first
-        // position as soon as the old stop is registered, even on a slow network.
-        guard let stop = await store.enqueueEnd(source, position: position, playbackReport: playbackReport) else {
-            return
-        }
-        Task {
-            if await stop.value { await synchronize() }
-        }
-        if let current = await store.card(for: source), !erased {
-            rememberSelection(current)
-            updateContinuing(current)
-        }
+        await queueStop(source, position: position, report: playbackReport, after: nil).value
     }
 }

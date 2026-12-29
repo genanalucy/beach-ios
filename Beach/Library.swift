@@ -163,6 +163,7 @@ private struct NowPlaying: View {
             let previous = checkIn
             Task {
                 await previous?.value
+                guard !session.erased else { return }
                 await store.finishViewing(id)
             }
         }
@@ -270,12 +271,7 @@ private struct NowPlaying: View {
         activeSource = nil
         let report = activeReport
         activeReport = nil
-        let snapshot = film.selecting(source)
-        let previous = checkIn
-        checkIn = Task {
-            await previous?.value
-            await session.stopSource(source, for: snapshot, position: position, playbackReport: report)
-        }
+        checkIn = session.queueStop(source, position: position, report: report, after: checkIn)
     }
 
     private func save(seconds: Double, duration: Double, ended: Bool, watched: Double, seeks: Int, hours: [Date: Double]) {
@@ -291,17 +287,8 @@ private struct NowPlaying: View {
             activeSource = start
             activeReport = selected?.report
         }
-        let previous = checkIn
-        let report = activeReport
-        let task = Task {
-            await previous?.value
-            if let start {
-                await session.setSource(start, for: snapshot)
-            }
-            await session.edit(.progress(position: position, duration: duration, session: id,
-                                         watched: watched, seeks: seeks), for: snapshot, startingSource: start,
-                               playbackReport: report)
-        }
-        checkIn = task
+        checkIn = session.queueProgress(snapshot, start: start, report: activeReport, id: id,
+                                        position: position, duration: duration, watched: watched,
+                                        seeks: seeks, after: checkIn)
     }
 }
