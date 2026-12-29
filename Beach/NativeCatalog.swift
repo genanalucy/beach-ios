@@ -4,10 +4,36 @@ struct NativeCatalog: View {
     @Environment(BeachSession.self) private var session
     @State private var changing = false
     @State private var seed = 0
+    @State private var showTop = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private enum Anchor: Hashable { case top }
 
     var body: some View {
+        ScrollViewReader { proxy in
+            catalog.toolbar {
+                if showTop {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                                proxy.scrollTo(Anchor.top, anchor: .top)
+                            }
+                        } label: {
+                            Label("返回首页顶部", systemImage: "arrow.up.to.line")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var catalog: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 24) {
+                CatalogShortcuts(seed: seed)
+                    .id(Anchor.top)
+                    .onAppear { showTop = false }
+                    .onDisappear { showTop = true }
                 if let message = session.homeError {
                     RetryStrip(message: message) { await session.refresh() }
                 }
@@ -18,13 +44,32 @@ struct NativeCatalog: View {
                             Text("正在更新 Emby 媒体库").font(.caption).foregroundStyle(.secondary)
                         }.padding(.horizontal)
                     }
-                    DiscoverWalls()
                     if !home.continuing.isEmpty {
-                        FilmShelf(title: "继续观看", films: home.continuing, wide: true)
+                        ContinueShelf(films: home.continuing)
                     }
                     if !home.recent.isEmpty {
-                        FilmShelf(title: "最近入库", films: home.recent, wide: false)
+                        VStack(alignment: .leading, spacing: 10) {
+                            NavigationLink {
+                                BrowseFilms()
+                            } label: {
+                                HStack {
+                                    Text("最近入库").font(.title3.bold())
+                                    Spacer()
+                                    HStack(spacing: 4) {
+                                        Text("全部").font(.subheadline)
+                                        Image(systemName: "chevron.right").font(.caption.bold())
+                                    }.foregroundStyle(Color.beachAccent)
+                                }
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("查看全部最近入库影片")
+                            .padding(.horizontal)
+                            FilmGrid(films: CatalogPresentation.recent(home.recent), home: true)
+                        }
                     }
+                    DiscoverWalls()
                     if !home.recommended.isEmpty {
                         HStack {
                             NavigationLink {
@@ -33,15 +78,15 @@ struct NativeCatalog: View {
                                 HStack(spacing: 6) {
                                     Text("为你推荐").font(.title3.bold())
                                     Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
-                                }
-                            }.buttonStyle(.plain)
+                                }.frame(minHeight: 44)
+                            }.buttonStyle(.plain).accessibilityAddTraits(.isHeader)
                             Spacer()
                             if changing { ProgressView() }
                             Button("换一批", systemImage: "shuffle") {
                                 Task { await shuffle() }
                             }.font(.subheadline).disabled(changing)
                         }.padding(.horizontal).padding(.bottom, -10)
-                        FilmGrid(films: home.recommended, recommendation: true)
+                        FilmGrid(films: home.recommended, recommendation: true, home: true)
                     }
                     if home.recent.isEmpty && home.continuing.isEmpty && home.recommended.isEmpty {
                         ContentUnavailableView("资料库还没有影片", systemImage: "film")
@@ -56,18 +101,13 @@ struct NativeCatalog: View {
         }
         .beachBackground()
         .navigationTitle("Beach")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 NavigationLink { BeachAssistant() } label: {
                     Label("AI 助手", systemImage: "sparkles")
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                NavigationLink { WatchHistory() } label: {
-                    Label("观看历史", systemImage: "clock.arrow.circlepath")
-                }
-            }
-            ToolbarItem(placement: .topBarTrailing) { SearchLink() }
         }
         .onChange(of: session.revision) { _, _ in seed = 0 }
         .refreshable { await session.refresh() }
@@ -86,6 +126,63 @@ struct NativeCatalog: View {
             session.home?.recommended = items
             if let home = session.home { await session.cache.writeHome(home) }
         } catch { session.notice = readableError(error) }
+    }
+}
+
+private struct CatalogShortcuts: View {
+    let seed: Int
+
+    var body: some View {
+        VStack(spacing: 16) {
+            NavigationLink {
+                BrowseFilms(searchMode: true)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                    Text("搜索片名、番号、演员").multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .frame(minHeight: 46)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .contentShape(Rectangle())
+            }
+            .padding(.horizontal)
+            ViewThatFits(in: .horizontal) {
+                links.padding(.horizontal)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    links.fixedSize(horizontal: true, vertical: false).padding(.horizontal)
+                }
+            }
+        }.buttonStyle(.plain)
+    }
+
+    private var links: some View {
+        HStack(spacing: 12) {
+            NavigationLink { WatchHistory() } label: {
+                shortcut("观看历史", "clock.arrow.circlepath")
+            }
+            NavigationLink { BrowseFilms(scope: "favorite") } label: {
+                shortcut("我的收藏", "heart.fill")
+            }
+            NavigationLink { BrowseFilms(scope: "later") } label: {
+                shortcut("稍后看", "bookmark.fill")
+            }
+            NavigationLink { RecommendationLibrary(hidden: false, initialSeed: seed) } label: {
+                shortcut("为你推荐", "sparkles.rectangle.stack.fill")
+            }
+        }
+    }
+
+    private func shortcut(_ title: String, _ symbol: String) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: symbol).font(.title3.weight(.medium))
+                .foregroundStyle(Color.beachAccent).accessibilityHidden(true)
+            Text(title).font(.footnote.weight(.medium)).fixedSize()
+        }
+        .frame(minWidth: 56, maxWidth: .infinity, minHeight: 48)
+        .contentShape(Rectangle())
     }
 }
 
@@ -114,27 +211,24 @@ struct RetryStrip: View {
     }
 }
 
-private struct FilmShelf: View {
-    let title: String
+private struct ContinueShelf: View {
     let films: [Film]
-    let wide: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             NavigationLink {
-                if wide { WatchHistory(scope: "unfinished") }
-                else { BrowseFilms() }
+                WatchHistory(scope: "unfinished")
             } label: {
                 HStack(spacing: 7) {
-                    Text(title).font(.title3.bold())
+                    Text("继续观看").font(.title3.bold())
                     Image(systemName: "chevron.right").font(.subheadline.bold()).foregroundStyle(.secondary)
-                }
+                }.frame(minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.plain).padding(.horizontal)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
                     ForEach(films) { film in
-                        FilmCard(film: film, wide: wide).frame(width: wide ? 232 : 126)
+                        FilmCard(film: film, wide: true).frame(width: 232)
                     }
                 }.scrollTargetLayout()
             }
@@ -147,15 +241,25 @@ private struct FilmShelf: View {
 private let posterColumns = [GridItem(.adaptive(minimum: 98, maximum: 160), spacing: 12)]
 
 struct FilmGrid: View {
+    @Environment(\.horizontalSizeClass) private var widthClass
+    @Environment(\.dynamicTypeSize) private var typeSize
     let films: [Film]
     var recommendation = false
     var hidden = false
     var showReleaseDate = false
+    var home = false
+
+    private var columns: [GridItem] {
+        guard home, widthClass == .compact else { return posterColumns }
+        let count = typeSize.isAccessibilitySize ? (typeSize >= .accessibility3 ? 1 : 2) : 3
+        return Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: count)
+    }
 
     var body: some View {
-        LazyVGrid(columns: posterColumns, alignment: .leading, spacing: 18) {
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
             ForEach(films) { film in
-                FilmCard(film: film, recommendation: recommendation, hidden: hidden, showReleaseDate: showReleaseDate)
+                FilmCard(film: film, recommendation: recommendation, hidden: hidden,
+                         showReleaseDate: showReleaseDate, showCode: home)
             }
         }.padding(.horizontal)
     }
@@ -178,6 +282,7 @@ private struct FilmCard: View {
     var recommendation = false
     var hidden = false
     var showReleaseDate = false
+    var showCode = false
 
     var body: some View {
         let item = session.displayed(film)
@@ -190,6 +295,10 @@ private struct FilmCard: View {
                     .font(.subheadline.weight(.medium))
                     .multilineTextAlignment(.leading)
                     .lineLimit(wide ? 1 : 2, reservesSpace: true)
+                if showCode, let code = CatalogPresentation.subtitle(code: item.code, title: item.title) {
+                    Text(code).font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Color.beachAccent).lineLimit(1)
+                }
                 if showReleaseDate {
                     Text(film.releaseDate.flatMap { $0.isEmpty ? nil : String($0.prefix(10)) } ?? "日期未标注")
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
