@@ -5,11 +5,26 @@ extension EmbyStore {
         Array(viewed().lazy.filter { $0.state.resume != nil }.prefix(20))
     }
 
-    func selection(id: Int, inContinuing: Bool?) throws -> (Film, [Film]?) {
+    func card(for source: BeachSource) -> Film? {
+        guard !erased, let id = itemGroups[source.itemID] else { return nil }
+        return cards[id]
+    }
+
+    func selection(for film: Film, inContinuing: Bool?) throws -> (Film, [Film]?) {
         guard !erased else { throw CancellationError() }
+        let id: Int
+        if film.explicitSource == true {
+            guard let source = film.playbackSources.first(where: { $0.id == film.sourceKey }),
+                  let group = itemGroups[source.itemID] else {
+                throw BeachError("该片源已不在当前媒体库中。")
+            }
+            id = group
+        } else {
+            id = film.id
+        }
         guard let current = cards[id] else { throw BeachError("该影片不在当前媒体库内。") }
-        // Rebuild the top twenty only if the film entered or left the list.
-        let membershipChanged = inContinuing.map { $0 != (current.state.resume != nil) } ?? false
+        // A split can put both the remaining card and the selected item on the list.
+        let membershipChanged = inContinuing.map { id != film.id || $0 != (current.state.resume != nil) } ?? false
         return (current, membershipChanged ? continuingFilms() : nil)
     }
 

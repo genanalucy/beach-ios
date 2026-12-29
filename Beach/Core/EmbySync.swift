@@ -8,8 +8,9 @@ extension EmbyStore {
         return reconciledFilmIDs.compactMap { cards[$0] }
     }
 
-    func choose(_ source: BeachSource, id: Int) throws -> Film? {
-        guard itemGroups[source.itemID] == id else { return nil }
+    func choose(_ source: BeachSource, for film: Film) throws -> Film? {
+        guard !erased, let id = itemGroups[source.itemID],
+              id == film.id || film.playbackSources.contains(where: { $0.itemID == source.itemID }) else { return nil }
         local.personal.films[id, default: EmbyPreference()].last = source.id
         try saveLocal()
         project(id)
@@ -160,8 +161,11 @@ extension EmbyStore {
     func apply(_ edit: DailyEdit, film: Film, playbackReport: EmbyPlaybackReport? = nil,
                startingSource: BeachSource? = nil) throws -> Film {
         guard !erased else { throw CancellationError() }
-        let id = film.id
-        guard let source = startingSource ?? film.embySources?.first(where: { $0.id == film.sourceKey }) ?? primary(id),
+        // A provider correction can split a card while its player is open.
+        // Follow the original item, never a different item left on the old card.
+        let selected = film.playbackSources.first { $0.id == film.sourceKey }
+        let fallback = film.sourceKey == nil && film.explicitSource != true ? primary(film.id) : nil
+        guard let source = startingSource ?? selected ?? fallback, let id = itemGroups[source.itemID],
               let row = row(for:source) else { throw BeachError("当前片源不可用") }
         let playbackReport = playbackReport ?? (startingSource == nil ? nil : .local())
         var pref = local.personal.films[id] ?? EmbyPreference()
@@ -314,6 +318,13 @@ extension EmbyStore {
             guard !erased else { throw CancellationError() }
             guard local.pending.first(where: { $0.item == change.item })?.nonce == change.nonce else { continue }
             if live && checkins[key] != playback { continue }
+            // A catalog or detail refresh can finish during this GET. Recheck
+            // the field we are about to write before trusting the older read.
+            if verify, let current = indexedUser(change.item), current != initial {
+                guard let initial else { continue }
+                let changes = UserChanges(current, replacing: initial, field: nil)
+                if change.field == "favorite" ? changes.favorite : changes.playback { continue }
+            }
             let collision: Bool
             switch change.field {
             case "favorite": collision = remote.favorite != change.before.favorite
@@ -348,6 +359,20 @@ extension EmbyStore {
                     } else {
                         try await api.report(id:change.item,sourceID:change.source,playback:playback ?? .local(),
                             position:change.target.position,paused:true,event:.stop)
+                        guard !erased else { throw CancellationError() }
+                        if let initial, let current = indexedUser(change.item),
+                           UserChanges(current, replacing: initial, field: nil).playback {
+                            // A stop acknowledgement contains no position. If another
+                            // read observed a change, confirm without resending the stop.
+                            let checked = try? await api.userData(id: change.item)
+                            guard !erased else { throw CancellationError() }
+                            let latest = indexedUser(change.item) ?? current
+                            let saved = latest == current ? checked ?? latest : latest
+                            let accepted = abs(saved.position - change.target.position) < 2
+                            if !accepted { conflicts += 1 }
+                            try acknowledge(change, user: saved, refresh: true, accepted: accepted)
+                            continue
+                        }
                     }
                 }
                 change.apply(to:&remote)
@@ -384,11 +409,15 @@ extension EmbyStore {
                 conflicts += 1
             }
             guard !erased else { throw CancellationError() }
-            if change.field == "favorite", let current = indexedUser(change.item), current != initial {
-                // A stop can finish while the independent favorite request is in flight.
-                let favorite = remote.favorite
-                remote = current
-                remote.favorite = favorite
+            if let current = indexedUser(change.item), current != initial {
+                // Keep independent updates confirmed during either the check or the write.
+                if change.field == "favorite" {
+                    let favorite = remote.favorite
+                    remote = current
+                    remote.favorite = favorite
+                } else if current.favorite != initial?.favorite {
+                    remote.favorite = current.favorite
+                }
             }
             try acknowledge(change, user: remote, refresh: refresh, accepted: !collision)
         }

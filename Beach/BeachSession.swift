@@ -79,6 +79,7 @@ final class BeachSession {
     private var indexing: Task<Void,Never>?
     var indexingEmby = false
     private var selections: [Int:Film] = [:]
+    private var selectionGroups: [String:Int] = [:]
     private var requestingLists = false
     private var syncAgain = false
     private var erased = false
@@ -129,6 +130,8 @@ final class BeachSession {
                         let changed = try await store.refreshIndex(force:false)
                         if changed, let self, !Task.isCancelled {
                             self.selections.removeAll()
+                            self.selectionGroups.removeAll()
+                            self.corrections.removeAll()
                             self.states.removeAll()
                             await self.replaceHome()
                         }
@@ -146,12 +149,32 @@ final class BeachSession {
     // The same title can be visible in several tabs or a pushed detail view.
     func displayed(_ film: Film) -> Film {
         if client.emby != nil {
+            // A player or source chooser can outlive a split of its original card.
+            if film.explicitSource == true {
+                guard let source = film.playbackSources.first(where: { $0.id == film.sourceKey }) else { return film }
+                let id = selectionGroups[source.itemID] ?? film.id
+                guard let current = corrections[id] ?? selections[id],
+                      current.playbackSources.contains(where: { $0.itemID == source.itemID }) else { return film }
+                return film.displayingEmby(current)
+            }
             return film.displayingEmby(corrections[film.id] ?? selections[film.id])
         }
         var item = corrections[film.id] ?? film
         item.state = film.state
         if let state = states[film.id] { item.state = film.state.merging(state) }
         return item
+    }
+
+    private func rememberSelection(_ film: Film) {
+        corrections[film.id] = nil
+        selections[film.id] = film
+        for source in film.playbackSources {
+            if let old = selectionGroups.updateValue(film.id, forKey: source.itemID), old != film.id,
+               selections[old]?.playbackSources.contains(where: { $0.itemID == source.itemID }) == true {
+                selections[old] = nil
+                corrections[old] = nil
+            }
+        }
     }
 
     func corrected(_ film: Film) async {
@@ -174,10 +197,9 @@ final class BeachSession {
     private func refreshSelection(_ film: Film, from store: EmbyStore) async throws -> Film {
         // An edit or reconciliation may have completed during the detail request.
         let inContinuing = home?.continuing.contains { $0.id == film.id }
-        let (current, continuing) = try await store.selection(id: film.id, inContinuing: inContinuing)
+        let (current, continuing) = try await store.selection(for: film, inContinuing: inContinuing)
         guard !erased, !Task.isCancelled else { throw CancellationError() }
-        corrections[film.id] = nil
-        selections[film.id] = current
+        rememberSelection(current)
         if let continuing {
             home?.continuing = continuing
         } else if let index = home?.continuing.firstIndex(where: { $0.id == film.id }) {
@@ -199,13 +221,12 @@ final class BeachSession {
                 let edited = try await store.apply(change, film: current, playbackReport: playbackReport,
                                                    startingSource: startingSource)
                 guard !erased else { return }
-                corrections[film.id] = nil
-                selections[film.id] = edited
+                rememberSelection(edited)
                 if change.field == "progress" { updateContinuing(edited) }
                 if case .feedback = change {
                     let hidden = edited.state.feedback == "dislike"
                     recommendationChange = RecommendationChange(id: edited.id, hidden: hidden)
-                    if hidden { home?.recommended.removeAll { $0.id == film.id } }
+                    if hidden { home?.recommended.removeAll { $0.id == edited.id } }
                 }
                 personalRevision += 1
                 if case .progress = change {
@@ -255,10 +276,7 @@ final class BeachSession {
                 } catch { syncError = readableError(error) }
                 let changed = await store.takeReconciledFilms()
                 if !erased, !changed.isEmpty {
-                    for film in changed {
-                        corrections[film.id] = nil
-                        selections[film.id] = film
-                    }
+                    for film in changed { rememberSelection(film) }
                     await replaceHome()
                 }
                 pending += await store.pendingCount
@@ -372,6 +390,7 @@ final class BeachSession {
         states.removeAll()
         corrections.removeAll()
         selections.removeAll()
+        selectionGroups.removeAll()
         await links.clear()
         await cache.clear()
         await refresh()
@@ -384,17 +403,15 @@ final class BeachSession {
         guard let store = client.emby else { return }
         let film = try await store.discoverSources(for: id)
         try Task.checkCancellation()
-        selections[id] = film
-        corrections[id] = nil
+        rememberSelection(film)
     }
 
     func setSource(_ source: BeachSource, for film: Film) async {
         guard !erased, let store = client.emby else { return }
-        if var item = try? await store.choose(source,id:film.id) {
+        if var item = try? await store.choose(source, for: film), !erased {
             item.sourceKey = source.id
             item.state = item.sourceStates?[source.id] ?? item.state
-            selections[item.id] = item
-            corrections[item.id] = nil
+            rememberSelection(item)
         }
     }
 
@@ -408,6 +425,10 @@ final class BeachSession {
         }
         Task {
             if await stop.value { await synchronize() }
+        }
+        if let current = await store.card(for: source), !erased {
+            rememberSelection(current)
+            updateContinuing(current)
         }
     }
 }
