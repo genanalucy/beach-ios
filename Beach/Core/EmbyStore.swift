@@ -198,8 +198,11 @@ actor EmbyStore {
             viewingID = id
             viewingItems.removeAll()
         }
-        if viewingItems[item]?.report != report {
-            viewingItems[item] = ViewedItem(report: report, interrupted: viewingItems[item]?.interrupted == true)
+        if viewingItems[item]?.interrupted == true {
+            // The old stop can still echo in a late detail after the new route starts.
+            viewingItems[item]?.report = report
+        } else if viewingItems[item]?.report != report {
+            viewingItems[item] = ViewedItem(report: report)
         }
     }
 
