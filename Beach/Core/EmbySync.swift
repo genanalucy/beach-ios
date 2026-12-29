@@ -228,6 +228,7 @@ extension EmbyStore {
         let before = row.movie.user
         var next = before
         var field: String?
+        var verifyStop = false
         switch edit {
         case .favorite(let value):
             next.favorite = value
@@ -249,6 +250,12 @@ extension EmbyStore {
             next.lastPlayed = ISO8601DateFormatter().string(from:Date())
             let report = playbackReport ?? checkins[source.id]
             if let session, let report {
+                // A different version can start after a completed stop but
+                // before an ambiguous date has been checked with Emby.
+                if session == viewingID, let prior = viewingItems[source.itemID],
+                   prior.verifyStop, prior.report != report {
+                    verifyStop = prior.stopped?.matches(before) == true
+                }
                 registerViewing(session, item: source.itemID, report: report)
             }
             // Keep local watch time, but don't let this session undo a remote edit.
@@ -280,7 +287,8 @@ extension EmbyStore {
             switch field {
             case "progress":
                 playback = playbackReport ?? checkins[source.id]
-                if let previous, let playback, previous.playback != playback, checkins[source.id] != playback {
+                if let playback, checkins[source.id] != playback,
+                   verifyStop || (previous != nil && previous?.playback != playback) {
                     queuedStarts[source.id] = QueuedStart(playback: playback, position: next.position,
                                                          paused: false, sample: next)
                 }
@@ -295,7 +303,9 @@ extension EmbyStore {
                                             before:previous?.before ?? before,target:next,playback:playback,
                                             previousStop:field == "progress" ? previous?.previousStop : nil,
                                             previousStart:field == "progress" ? previous?.previousStart : nil,
-                                            previousProgress:field == "progress" ? previous?.previousProgress : nil))
+                                            previousProgress:field == "progress" ? previous?.previousProgress : nil,
+                                            followsConfirmedStop: field == "progress" && (verifyStop ||
+                                                (previous?.playback == playback && previous?.followsConfirmedStop == true)) ? true : nil))
         }
         local.personal.films[id] = pref
         try saveLocal()
@@ -391,12 +401,17 @@ extension EmbyStore {
             let collision: Bool
             switch change.field {
             case "favorite": collision = remote.favorite != change.before.favorite
+            case "progress" where change.followsConfirmedStop == true &&
+                                  remote.played == change.before.played &&
+                                  (remote.position * 10_000_000).rounded() == (change.before.position * 10_000_000).rounded():
+                // The server can timestamp our successful stop independently.
+                collision = false
             case "progress" where change.previousStop.map({ matchesReport($0, remote) }) == true ||
                                   change.previousStart.map({ matchesReport($0, remote) }) == true ||
                                   change.previousProgress.map({ matchesReport($0, remote) }) == true:
                 collision = false
             default: collision = !samePlaybackDate(remote.lastPlayed, change.before.lastPlayed) ||
-                abs(remote.position - change.before.position) >= 2 || remote.played != change.before.played ||
+                !remote.matchesPosition(change.before.position) || remote.played != change.before.played ||
                 (change.isManualPlaybackEdit && remote.playCountMissing != true &&
                  change.before.playCountMissing != true && remote.playCount != change.before.playCount)
             }
@@ -442,6 +457,7 @@ extension EmbyStore {
                     local.pending[next].previousStop = nil
                     local.pending[next].previousStart = nil
                     local.pending[next].previousProgress = nil
+                    local.pending[next].followsConfirmedStop = nil
                     let sourceKey = change.item + ":" + local.pending[next].source
                     if change.field == "history", let active = checkins[sourceKey], active == local.pending[next].playback {
                         unconfirmedCheckins.insert(sourceKey)
@@ -536,16 +552,17 @@ extension EmbyStore {
     private func recheckReport(_ change: SourceEdit, initial: EmbyUserData?) async throws
         -> (user: EmbyUserData, conflict: Bool)? {
         guard !erased else { throw CancellationError() }
-        let observed = reportReads[change.nonce]?.changed
+        let observed = reportReads[change.nonce]
         guard let initial, let current = indexedUser(change.item),
-              observed != nil || UserChanges(current, replacing: initial, field: nil).playback else { return nil }
+              observed?.changed != nil || observed?.needsVerification == true ||
+              UserChanges(current, replacing: initial, field: nil).playback else { return nil }
         let checked = try? await api.userData(id: change.item)
         guard !erased else { throw CancellationError() }
         let latest = indexedUser(change.item) ?? current
         let changes = UserChanges(latest, replacing: current, field: nil)
         var saved = changes.playback ? latest : checked ?? reportReads[change.nonce]?.changed ?? latest
         if changes.favorite { saved.favorite = latest.favorite }
-        let conflict = abs(saved.position - change.target.position) >= 2 || saved.played != change.target.played
+        let conflict = !saved.matchesPosition(change.target.position) || saved.played != change.target.played
         if conflict {
             interruptViewing(item: change.item, report: change.playback)
             // A later sample (including a queued version switch) inherited
@@ -599,6 +616,7 @@ extension EmbyStore {
                 local.pending[index].previousStart = nil
                 local.pending[index].previousProgress = nil
                 local.pending[index].previousStop = nil
+                local.pending[index].followsConfirmedStop = nil
             }
             try saveLocal()
         }

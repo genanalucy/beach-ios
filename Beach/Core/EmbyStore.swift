@@ -7,6 +7,12 @@ extension EmbyUserData {
     // A last-played timestamp alone is not evidence of playback.
     var hasHistory: Bool { played || position > 0 }
     var historyDate: String? { hasHistory ? lastPlayed : nil }
+    var hasOnlyPlaybackDate: Bool { !hasHistory && !(lastPlayed ?? "").isEmpty }
+
+    func matchesPosition(_ seconds: Double) -> Bool {
+        // The reporting tolerance must never hide a reset to zero.
+        (position == 0) == (seconds == 0) && abs(position - seconds) < 2
+    }
 }
 
 func beachDigest(_ text: String) -> String {
@@ -57,6 +63,9 @@ struct SourceEdit: Codable {
     // the first progress update or stop is acknowledged.
     var previousStart: EmbyUserData?
     var previousProgress: EmbyUserData?
+    // A handoff can end offline before verification. The stop in 'before'
+    // was acknowledged locally but Emby may have assigned its own date.
+    var followsConfirmedStop: Bool?
     var nonce = UUID()
 }
 
@@ -214,6 +223,7 @@ actor EmbyStore {
     struct ViewedItem {
         var report: EmbyPlaybackReport
         var stopped: ConfirmedPlayback?
+        var verifyStop = false
         var interrupted = false
     }
     var viewingID: UUID?
@@ -255,6 +265,7 @@ actor EmbyStore {
         let item: String
         let initial: EmbyUserData
         var changed: EmbyUserData?
+        var needsVerification = false
     }
     var reportReads: [UUID: ReportRead] = [:]
     // Between reports the index can change independently of the player.
@@ -265,13 +276,31 @@ actor EmbyStore {
         var startPosition: Double?
 
         func matches(_ other: EmbyUserData) -> Bool {
-            other.played == user.played && (abs(other.position - user.position) < 2 ||
-                startPosition.map { abs(other.position - $0) < 2 } == true)
+            other.played == user.played && (other.matchesPosition(user.position) ||
+                startPosition.map { other.matchesPosition($0) } == true)
         }
     }
     var confirmedCheckins: [String: ConfirmedPlayback] = [:]
 
     func preservePlayback(_ user: EmbyUserData, item: String, current: EmbyUserData) -> EmbyUserData {
+        // A preview and another device seeking to zero can look identical.
+        // Keep the known resume on screen, but verify before the next write.
+        if user.hasOnlyPlaybackDate, current.hasHistory {
+            if playbackOrder(user.lastPlayed) > playbackOrder(current.lastPlayed) {
+                if viewingItems[item]?.stopped != nil {
+                    viewingItems[item]?.verifyStop = true
+                }
+                for (key, baseline) in confirmedCheckins where baseline.item == item {
+                    unconfirmedCheckins.insert(key)
+                }
+                for (key, read) in reportReads where read.item == item {
+                    reportReads[key]?.needsVerification = true
+                }
+            }
+            var saved = current
+            saved.favorite = user.favorite
+            return saved
+        }
         // A stale detail response can echo the old player's position after
         // another device has already displaced it. Still accept its favorite.
         if let viewing = viewingItems[item], viewing.interrupted, let stop = viewing.stopped,
@@ -513,6 +542,11 @@ actor EmbyStore {
     private func catalogUser(_ incoming: EmbyUserData, item: String) -> EmbyUserData {
         guard let current = indexedUser(item) else { return incoming }
         let fields = indexChanges?[item]
+        if incoming.hasOnlyPlaybackDate, current.hasHistory, fields?.playback != true {
+            var saved = preservePlayback(incoming, item: item, current: current)
+            if fields?.favorite == true { saved.favorite = current.favorite }
+            return saved
+        }
         // A deliberate clear removes the date and explicitly resets the count.
         let cleared = !incoming.hasHistory && (incoming.lastPlayed ?? "").isEmpty &&
             incoming.playCount == 0 && incoming.playCountMissing != true
@@ -546,7 +580,8 @@ actor EmbyStore {
                     let observed = observedPlaybackItems
                     for var movie in page.items {
                         guard seen.insert(movie.id).inserted else { continue }
-                        if observed.contains(movie.id), movie.user.hasHistory || movie.user.playCountMissing != true {
+                        if observed.contains(movie.id), movie.user.hasHistory || movie.user.hasOnlyPlaybackDate ||
+                            movie.user.playCountMissing != true {
                             observePlayback(catalogUser(movie.user, item: movie.id), item: movie.id)
                         }
                         movie.overview = nil
