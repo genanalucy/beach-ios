@@ -127,7 +127,31 @@ actor EmbyStore {
     var local: EmbyLocal
     var groups: [Int: [IndexedMovie]] = [:]
     var cards: [Int: Film] = [:]
-    private(set) var historyDates: [Int: String] = [:]
+    private(set) var historyDates: [Int: (raw: String, order: String)] = [:]
+    private let utcSeconds = ISO8601DateFormatter()
+
+    // Compare UTC whole seconds plus the original decimal digits. Converting
+    // the fraction through Date rounds distinct Emby ticks to the same value.
+    func playbackOrder(_ value: String?) -> String {
+        guard let value, !value.isEmpty else { return "" }
+        // Keep unzoned or incomplete input distinct from an explicit UTC stamp.
+        guard value.utf8.count >= 20 else { return "!" + value }
+        let utc = value.hasSuffix("Z")
+        let suffix = utc ? 1 : 6
+        guard value.count >= 19 + suffix else { return "!" + value }
+        var body = value.dropLast(suffix)
+        if body.count > 19 {
+            let fraction = body.dropFirst(19)
+            guard fraction.first == ".", fraction.count > 1,
+                  fraction.dropFirst().utf8.allSatisfy({ (48...57).contains($0) }) else { return "!" + value }
+            while body.last == "0" { body.removeLast() }
+            if body.last == "." { body.removeLast() }
+        }
+        if utc { return String(body) }
+        let stamp = String(body.prefix(19)) + value.suffix(suffix)
+        guard let date = utcSeconds.date(from: stamp) else { return "!" + value }
+        return String(utcSeconds.string(from: date).dropLast()) + body.dropFirst(19)
+    }
     var ordered: [Int] = []
     var details: [String: EmbyMovie] = [:]
     // Only track items changed while a detail or catalog request is in flight.
@@ -250,17 +274,17 @@ actor EmbyStore {
         // another device has already displaced it. Still accept its favorite.
         if let viewing = viewingItems[item], viewing.interrupted, let stop = viewing.stopped,
            stop.matches(user), !stop.matches(current),
-           (user.historyDate ?? "") <= (current.historyDate ?? "") {
+           playbackOrder(user.historyDate) <= playbackOrder(current.historyDate) {
             var saved = current
             saved.favorite = user.favorite
             return saved
         }
         for (key, baseline) in confirmedCheckins where baseline.item == item {
-            let incomingDate = user.historyDate ?? ""
-            let currentDate = current.historyDate ?? ""
+            let incomingDate = playbackOrder(user.historyDate)
+            let currentDate = playbackOrder(current.historyDate)
             let older = !incomingDate.isEmpty && incomingDate < currentDate
             let echo = conflictedCheckins.contains(key) && baseline.matches(user) && !baseline.matches(current)
-                && incomingDate <= max(currentDate, baseline.user.historyDate ?? "")
+                && incomingDate <= max(currentDate, playbackOrder(baseline.user.historyDate))
             if older || echo {
                 var saved = current
                 saved.favorite = user.favorite
@@ -488,7 +512,8 @@ actor EmbyStore {
         // A deliberate clear removes the date and explicitly resets the count.
         let cleared = !incoming.hasHistory && (incoming.lastPlayed ?? "").isEmpty &&
             incoming.playCount == 0 && incoming.playCountMissing != true
-        let older = (current.historyDate ?? "") > (incoming.historyDate ?? "")
+        let older = current.historyDate != incoming.historyDate &&
+            playbackOrder(current.historyDate) > playbackOrder(incoming.historyDate)
         var user = fields?.playback == true || (older && !cleared) ? current : incoming
         user.favorite = fields?.favorite == true ? current.favorite : incoming.favorite
         if !conflictedCheckins.isEmpty || viewingItems[item]?.interrupted == true {
@@ -717,7 +742,7 @@ actor EmbyStore {
             ?? rows.lazy.compactMap { $0.movie.year }.first.map(String.init)
         var states: [String: FilmState] = [:]
         var marked: [String] = []
-        var latest: (String, FilmState)?
+        var latest: ((raw: String, order: String), FilmState)?
         for row in rows {
             let mid = row.movie.id
             itemGroups[mid] = id
@@ -741,7 +766,8 @@ actor EmbyStore {
             for v in row.versions { states[v.id] = state }
             if user.hasHistory {
                 let time = user.lastPlayed ?? ""
-                if latest == nil || time > (latest?.0 ?? "") { latest = (time, state) }
+                let order = playbackOrder(time)
+                if latest == nil || order > (latest?.0.order ?? "") { latest = ((time, order), state) }
             }
         }
         film.sourceStates = states

@@ -69,12 +69,14 @@ extension EmbyStore {
     }
 
     func last(_ id: Int) -> String {
-        historyDates[id] ?? ""
+        historyDates[id]?.raw ?? ""
     }
+
+    private func lastOrder(_ id: Int) -> String { historyDates[id]?.order ?? "" }
 
     func viewed() -> [Film] {
         all.filter(hasHistory)
-            .sorted { last($0.id) > last($1.id) }
+            .sorted { lastOrder($0.id) > lastOrder($1.id) }
     }
 
     func suggestions(seed: Int, limit: Int, offset: Int, hidden: Bool = false, related: Film? = nil) -> LibraryPage {
@@ -239,7 +241,7 @@ extension EmbyStore {
                 let b = ascending ? left : right
                 switch sort {
                 case "title": return a.title.localizedStandardCompare(b.title) == .orderedDescending
-                case "played": return last(a.id) > last(b.id)
+                case "played": return lastOrder(a.id) > lastOrder(b.id)
                 case "rating": return a.state.rating > b.state.rating
                 case "dur": return (a.duration ?? 0) > (b.duration ?? 0)
                 case "size": return size(a.id) > size(b.id)

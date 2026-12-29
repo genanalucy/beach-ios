@@ -618,16 +618,7 @@ extension EmbyStore {
     private func samePlaybackDate(_ lhs: String?, _ rhs: String?) -> Bool {
         if lhs == rhs { return true }
         guard let lhs, let rhs else { return false }
-        // Emby may pad fractional seconds. Preserve every significant digit, including
-        // sub-millisecond changes that a round trip through Date could discard.
-        func normalized(_ value: String) -> String {
-            guard let range = value.range(of: #"\.[0-9]+(?=Z$|[+-][0-9]{2}:[0-9]{2}$)"#,
-                                          options: .regularExpression) else { return value }
-            var fraction = value[range]
-            while fraction.last == "0" { fraction.removeLast() }
-            return value.replacingCharacters(in: range, with: fraction == "." ? "" : String(fraction))
-        }
-        return normalized(lhs) == normalized(rhs)
+        return playbackOrder(lhs) == playbackOrder(rhs)
     }
 
     func indexedUser(_ item: String) -> EmbyUserData? {
