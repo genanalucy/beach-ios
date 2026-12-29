@@ -26,7 +26,10 @@ final class MPVPlayback {
         options = [
             "config": "no", "idle": "yes", "keep-open": "yes", "vo": "gpu-next",
             "gpu-api": "vulkan", "gpu-context": "moltenvk", "hwdec": software ? "no" : "videotoolbox",
-            "ao": "avfoundation,audiounit", "input-default-bindings": "no", "tls-verify": "yes",
+            // AVFoundation queues seconds of audio at the old speed (mpv #14483).
+            // Use pull-based AudioUnit and keep our non-mixing playback session.
+            "ao": "audiounit,avfoundation", "audio-exclusive": "yes",
+            "input-default-bindings": "no", "tls-verify": "yes",
             "cache": "yes", "cache-secs": String(max(0.3, Double(cacheMS) / 1000)),
             "demuxer-max-bytes": "32MiB", "demuxer-max-back-bytes": "8MiB",
             "sub-auto": "no", "audio-file-auto": "no", "sub-ass-override": "no",

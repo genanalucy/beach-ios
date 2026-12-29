@@ -17,6 +17,7 @@ public final class MPVClient: @unchecked Sendable {
         public var width = 0, height = 0, dropped = 0, bytes: Int64 = 0
         public var frames: Int32 = 0
         public var codec: String?, hardware: String?, bitrate: Int?
+        public var audioOutput: String?
         public var audio: [Track] = [], subtitles: [Track] = []
         public var aid: Int32 = -1, sid: Int32 = -1
     }
@@ -179,6 +180,7 @@ public final class MPVClient: @unchecked Sendable {
         state.bytes &+= Int64(min(number("cache-speed"), 1.0e12) * elapsed)
         state.codec = string("video-format")
         state.hardware = string("hwdec-current")
+        state.audioOutput = string("current-ao")
         state.dropped = Int(string("frame-drop-count") ?? "") ?? 0
         state.bitrate = Int(string("video-bitrate") ?? "")
         state.aid = Int32(string("aid") ?? "") ?? -1

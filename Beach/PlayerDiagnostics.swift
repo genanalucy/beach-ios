@@ -64,6 +64,9 @@ struct PlayerDiagnostics: View {
                     }
                     LabeledContent("视频编码", value: track.codec ?? "未知")
                     if let mpv = playback.player.mpv {
+                        if let output = mpv.state.audioOutput {
+                            LabeledContent("音频输出", value: output)
+                        }
                         let hw = mpv.state.hardware ?? "no"
                         LabeledContent("解码方式", value: hw == "no" ? "软件解码" : hw)
                         if mpv.fps > 0 {
