@@ -245,9 +245,7 @@ extension EmbyStore {
 
     func commit(_ user: EmbyUserData, item: String, field: String? = nil) {
         // A second toggle can return to the original value before an old GET finishes.
-        if detailReads[item] != nil, let previous = indexedUser(item) {
-            detailReads[item]?.record(user, replacing: previous, field: field)
-        }
+        recordUserChanges(user, item: item, field: field, fromDetail: false)
         updateItem(user, item: item)
     }
 

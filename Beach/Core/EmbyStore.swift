@@ -130,7 +130,24 @@ actor EmbyStore {
     private(set) var historyDates: [Int: String] = [:]
     var ordered: [Int] = []
     var details: [String: EmbyMovie] = [:]
-    // Keep ordering information only while detail reads overlap writes or each other.
+    // Only track items changed while a detail or catalog request is in flight.
+    struct UserChanges {
+        var favorite = false
+        var playback = false
+
+        init(_ user: EmbyUserData, replacing previous: EmbyUserData, field: String?) {
+            favorite = field == "favorite" || previous.favorite != user.favorite
+            var oldPlayback = previous
+            oldPlayback.favorite = user.favorite
+            playback = (field != nil && field != "favorite") || oldPlayback != user
+        }
+
+        mutating func include(_ newer: UserChanges) {
+            favorite = favorite || newer.favorite
+            playback = playback || newer.playback
+        }
+    }
+    private var indexChanges: [String: UserChanges]?
     struct DetailReads {
         var pending = 0
         var issued = 0
@@ -138,14 +155,21 @@ actor EmbyStore {
         var favoriteThrough = 0
         var playbackThrough = 0
 
-        mutating func record(_ user: EmbyUserData, replacing previous: EmbyUserData, field: String?) {
-            var playback = previous
-            if field == "favorite" || previous.favorite != user.favorite { favoriteThrough = issued }
-            playback.favorite = user.favorite
-            if (field != nil && field != "favorite") || playback != user { playbackThrough = issued }
+        mutating func record(_ changes: UserChanges) {
+            if changes.favorite { favoriteThrough = issued }
+            if changes.playback { playbackThrough = issued }
         }
     }
     var detailReads: [String: DetailReads] = [:]
+
+    func recordUserChanges(_ user: EmbyUserData, item: String, field: String?, fromDetail: Bool) {
+        guard indexChanges != nil || (!fromDetail && detailReads[item] != nil),
+              let previous = indexedUser(item) else { return }
+        let changes = UserChanges(user, replacing: previous, field: field)
+        guard changes.favorite || changes.playback else { return }
+        if !fromDetail { detailReads[item]?.record(changes) }
+        indexChanges?[item, default: changes].include(changes)
+    }
     var extras: [Int: (FilmExtras, String?)] = [:]
     var checkins: [String: EmbyPlaybackReport] = [:]
     struct QueuedStart {
@@ -167,7 +191,9 @@ actor EmbyStore {
     var ranking: (seed: Int, hidden: Bool, related: Int?, follows: [BeachFollow], rows: [(Int,String)])?
     private var reconciled: Date?
     var reviews: [String:(Int,String?)] = [:]
-    var generation = 0
+    var generation = 0 {
+        didSet { indexChanges = nil }
+    }
     var missingIndex = true
     var lastIndex: Date?
     var activeSync = false
@@ -337,6 +363,7 @@ actor EmbyStore {
                 var seen = Set<String>()
                 while true {
                     try Task.checkCancellation()
+                    guard generation == epoch else { throw CancellationError() }
                     let page = try await api.movies(libraryID: library.id, offset: start, limit: 300,
                                                     change: change, since: since)
                     guard generation == epoch else { throw CancellationError() }
@@ -366,6 +393,8 @@ actor EmbyStore {
            started.timeIntervalSince(reconciled) < 86_400 { return false }
         generation += 1
         let epoch = generation
+        indexChanges = [:]
+        defer { if generation == epoch { indexChanges = nil } }
         let available = try await api.libraries()
         guard generation == epoch else { throw CancellationError() }
         let selections = selectedLibraries().compactMap { choice in available.first { $0.id == choice.id } }
@@ -390,11 +419,21 @@ actor EmbyStore {
         }
         guard generation == epoch else { throw CancellationError() }
         try Task.checkCancellation()
-        for i in rows.indices {
-            if let current = details[rows[i].movie.id], let time = current.user.historyDate,
-               time > (rows[i].movie.user.historyDate ?? "") { rows[i].movie.user = current.user }
-        }
         let full = since == nil
+        for i in rows.indices {
+            let item = rows[i].movie.id
+            guard let current = indexedUser(item) else { continue }
+            let fields = indexChanges?[item]
+            let incoming = rows[i].movie.user
+            // A deliberate clear removes the date and explicitly resets the
+            // count. An omitted count alone cannot invalidate dated progress.
+            let cleared = !incoming.hasHistory && (incoming.lastPlayed ?? "").isEmpty &&
+                incoming.playCount == 0 && incoming.playCountMissing != true
+            let older = (current.historyDate ?? "") > (incoming.historyDate ?? "")
+            if fields?.playback == true || (older && !cleared) { rows[i].movie.user = current }
+            rows[i].movie.user.favorite = fields?.favorite == true ? current.favorite : incoming.favorite
+        }
+        if selections.count > 1 { reconcileLibraries(in: &rows, full: full) }
         let snapshot = EmbyIndex.Snapshot(updated: started, reconciled: full ? started : reconciled)
         try EmbyIndex(file: indexFile).write(rows, replacing: full, snapshot: snapshot)
         if full { try? FileManager.default.removeItem(at: legacyFile) }
@@ -403,6 +442,35 @@ actor EmbyStore {
         if full { rebuild(rows) }
         else if !rows.isEmpty { merge(rows) }
         return full || !rows.isEmpty
+    }
+
+    // Libraries are fetched in order. The last response for an item supplies
+    // its user data, even when an incremental pass skipped one of its copies.
+    private func reconcileLibraries(in rows: inout [IndexedMovie], full: Bool) {
+        var latest = [String: Int]()
+        var earlierLibraries = [String: Set<String>]()
+        for i in rows.indices.reversed() {
+            let item = rows[i].movie.id
+            if let last = latest[item] {
+                if !full { earlierLibraries[item, default: []].insert(rows[i].library.id) }
+                if rows[i].key != rows[last].key { rows[i].movie = rows[last].movie }
+                else { rows[i].movie.user = rows[last].movie.user }
+            } else { latest[item] = i }
+        }
+        guard !full else { return }
+        for (item, last) in latest {
+            guard let id = itemGroups[item], let previous = groups[id] else { continue }
+            let incoming = rows[last]
+            for var row in previous where row.movie.id == item && row.library.id != incoming.library.id {
+                // Only fill missing libraries. A provider correction moves all
+                // copies to the new card, leaving independent items in place.
+                guard earlierLibraries[item]?.contains(row.library.id) != true else { continue }
+                if row.key != incoming.key { row.movie = incoming.movie }
+                else if row.movie.user != incoming.movie.user { row.movie.user = incoming.movie.user }
+                else { continue }
+                rows.append(row)
+            }
+        }
     }
 
     private func merge(_ rows: [IndexedMovie]) {
@@ -414,6 +482,9 @@ actor EmbyStore {
                 groups[old]?.removeAll { $0.movie.id == item && $0.library.id == row.library.id }
                 changed.insert(old)
             }
+        }
+        for row in rows {
+            let item = row.movie.id
             details[item] = nil
             let id = beachID(row.key)
             groups[id, default: []].append(row)

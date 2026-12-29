@@ -445,7 +445,8 @@ struct EmbyClient {
         try await serverStream(id: id, sourceID: sourceID, route: .original).url
     }
 
-    func serverStream(id: String, sourceID: String, route: EmbyRoute) async throws -> EmbyStream {
+    func serverStream(id: String, sourceID: String, route: EmbyRoute,
+                      beforeHLS: () async throws -> Void = {}) async throws -> EmbyStream {
         let copy = route != .transcode
         var body: EmbyJSON = ["UserId": account.userID, "EnableDirectPlay": !route.hls,
                               "EnableDirectStream": !route.hls, "EnableTranscoding": true,
@@ -483,6 +484,7 @@ struct EmbyClient {
                   let target = relayStream(stream, fallback: fallback, hls: true) else {
                 throw BeachError("Emby 未提供兼容的 HLS 地址，请检查服务器转码权限。")
             }
+            try await beforeHLS()
             let variant = try await EmbyHLS.variant(master: target, session: session)
             return EmbyStream(url: variant, route: route, sessionID: sessionID)
         }

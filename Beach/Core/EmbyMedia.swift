@@ -62,7 +62,9 @@ extension EmbyStore {
             throw BeachError("片源不在当前选库范围内")
         }
         if route != .direct {
-            let stream = try await api.serverStream(id: source.itemID, sourceID: source.mediaID, route: route)
+            let stream = try await api.serverStream(id: source.itemID, sourceID: source.mediaID, route: route) {
+                try self.checkMediaAccess()
+            }
             try checkMediaAccess()
             return stream
         }
@@ -119,6 +121,7 @@ extension EmbyStore {
         if latest.playbackThrough >= request { movie.user = current }
         movie.user.favorite = favorite
         detailReads[item]?.applied = request
+        recordUserChanges(movie.user, item: item, field: nil, fromDetail: true)
         if details.count >= 200, let key = details.keys.first { details.removeValue(forKey:key) }
         details[item] = movie
         updateItem(movie.user, item: item, sources: movie.sources)
