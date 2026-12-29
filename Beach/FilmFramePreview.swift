@@ -12,6 +12,7 @@ struct FilmFramePreview: View {
     @State private var url: URL?
     @State private var stream: VideoPlayback?
     @State private var attempt = 0
+    @State private var borrowedLink: UUID?
     @State private var loadFailure: String?
     @State private var error: String?
     @State private var start: ViewingMark?
@@ -97,6 +98,7 @@ struct FilmFramePreview: View {
         loadFailure = nil
         direct = nil
         attempt = 0
+        borrowedLink = nil
     }
 
     private func reload() {
@@ -110,6 +112,11 @@ struct FilmFramePreview: View {
         close()
         guard let direct = selected.direct, loadFailure == nil, let store = session.client.emby else { return }
         do {
+            if selected.attempt > 0, let failed = borrowedLink {
+                await session.links.discardFailedPreview(failed)
+                guard !Task.isCancelled, request == selected else { return }
+            }
+            borrowedLink = nil
             if selected.playerID != nil,
                let local = await session.videos.activePreviewURL(for: film.selecting(source), direct: direct) {
                 guard !Task.isCancelled, request == selected else { return }
@@ -117,8 +124,10 @@ struct FilmFramePreview: View {
                 return
             }
             let link: URL
-            if direct, selected.attempt == 0, let warm = await session.links.warmed(film.id, sourceID: source.id) {
-                link = warm
+            if direct, selected.attempt == 0, let warm = await session.links.previewLink(film.id, sourceID: source.id) {
+                guard !Task.isCancelled, request == selected else { return }
+                borrowedLink = warm.nonce
+                link = warm.url
             } else {
                 link = try await store.previewURL(for: source, direct: direct)
             }

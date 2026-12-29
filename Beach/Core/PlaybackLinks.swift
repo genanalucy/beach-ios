@@ -22,8 +22,19 @@ actor PlaybackLinks {
     init(lifetime: Duration = .seconds(30)) { self.lifetime = lifetime }
 
     func warmed(_ id: Int, sourceID: String) async -> URL? {
-        guard let entry = current, entry.preload, entry.id == id, entry.sourceID == sourceID else { return nil }
-        return try? await result(entry, consumer: .playback)
+        await previewLink(id, sourceID: sourceID)?.url
+    }
+
+    func previewLink(_ id: Int, sourceID: String) async -> (url: URL, nonce: UUID)? {
+        guard let entry = current, entry.preload, entry.id == id, entry.sourceID == sourceID,
+              let url = try? await result(entry, consumer: .playback) else { return nil }
+        return (url, entry.nonce)
+    }
+
+    func discardFailedPreview(_ nonce: UUID) {
+        // A delayed retry must never clear a newer link, even for the same source.
+        guard let entry = current, entry.preload, entry.nonce == nonce, entry.ready != nil else { return }
+        clear()
     }
 
     // Emby already returned the playback info. Reuse a completed link, but

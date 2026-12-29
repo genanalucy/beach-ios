@@ -412,12 +412,6 @@ struct EmbyClient {
         return EmbyPlayback(sources: sources, sessionID: data.string("PlaySessionId") ?? UUID().uuidString)
     }
 
-    func directURL(id: String, sourceID: String? = nil, forPlayback: Bool = true) async throws -> URL? {
-        // Warming a link needs the temporary URL without declaring a playback session.
-        let info = try await playbackInfo(id: id, sourceID: sourceID, forPlayback: forPlayback, retainRemoteURL: true)
-        return try await directURL(info: info, sourceID: sourceID)
-    }
-
     func directURL(info: EmbyPlayback, sourceID: String?) async throws -> URL? {
         let selected = info.sources.first { sourceID == nil || sourceID == "" || $0.id == sourceID }
         guard let selected, !selected.requiresHeaders,

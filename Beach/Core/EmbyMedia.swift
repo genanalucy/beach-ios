@@ -24,7 +24,12 @@ extension EmbyMovie {
 }
 
 extension EmbyStore {
+    private func checkMediaAccess() throws {
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
+    }
+
     func previewURL(for source: BeachSource, direct: Bool) async throws -> URL {
+        try checkMediaAccess()
         guard row(for: source)?.versions.contains(where: { $0.id == source.id }) == true else {
             throw BeachError("该片源不在当前媒体库中。")
         }
@@ -33,26 +38,36 @@ extension EmbyStore {
     }
 
     func resolve(_ source: BeachSource, relay: Bool, forPlayback: Bool = true) async throws -> URL {
-        guard row(for:source) != nil else { throw BeachError("片源不在当前选库范围内") }
-        if relay { return try await api.relayURL(id:source.itemID,sourceID:source.mediaID) }
-        guard let url = try await api.directURL(id: source.itemID, sourceID: source.mediaID, forPlayback: forPlayback) else {
+        try checkMediaAccess()
+        guard row(for: source) != nil else { throw BeachError("片源不在当前选库范围内") }
+        if relay {
+            let url = try await api.relayURL(id: source.itemID, sourceID: source.mediaID)
+            try checkMediaAccess()
+            return url
+        }
+        let info = try await api.playbackInfo(id: source.itemID, sourceID: source.mediaID,
+                                              forPlayback: forPlayback, retainRemoteURL: true)
+        // A retired login must not follow a redirect from a late PlaybackInfo response.
+        try checkMediaAccess()
+        guard let url = try await api.directURL(info: info, sourceID: source.mediaID) else {
             throw BeachError("Emby 未提供可用的直链，请使用自动播放。")
         }
+        try checkMediaAccess()
         return url
     }
 
     func openStream(_ source: BeachSource, route: EmbyRoute, links: PlaybackLinks? = nil) async throws -> EmbyStream {
-        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        try checkMediaAccess()
         guard let filmID = itemGroups[source.itemID], row(for: source) != nil else {
             throw BeachError("片源不在当前选库范围内")
         }
         if route != .direct {
             let stream = try await api.serverStream(id: source.itemID, sourceID: source.mediaID, route: route)
-            guard !erased, !Task.isCancelled else { throw CancellationError() }
+            try checkMediaAccess()
             return stream
         }
         let info = try await api.playbackInfo(id: source.itemID, sourceID: source.mediaID)
-        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        try checkMediaAccess()
         guard let selected = info.sources.first(where: { $0.id == source.mediaID }), !selected.requiresHeaders
         else { throw BeachError("该片源需要通过 Emby 播放。") }
         let url: URL
@@ -71,7 +86,7 @@ extension EmbyStore {
                 url = warmed
             }
         }
-        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        try checkMediaAccess()
         return EmbyStream(url: url, route: .direct, sessionID: info.sessionID)
     }
 
@@ -93,6 +108,7 @@ extension EmbyStore {
     }
 
     func discoverSources(for id: Int, matching sourceID: String? = nil) async throws -> Film {
+        try checkMediaAccess()
         let item: String
         if let sourceID {
             // A mark can belong to a secondary library or a version only exposed by PlaybackInfo.
