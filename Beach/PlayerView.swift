@@ -1729,7 +1729,8 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     func background(continueAudio: Bool) {
         if !continueAudio { cancelQueuedSeek() }
         traffic.sample(bytes: nil, uptime: ProcessInfo.processInfo.systemUptime)
-        videoResume.enter(audio: continueAudio, playing: playing, position: livePosition)
+        let entryPosition = livePosition
+        videoResume.enter(audio: continueAudio, playing: playing, position: entryPosition)
         backgroundPolicy = continueAudio
         player.mpv?.background()
         if continueAudio {
@@ -1738,6 +1739,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 suspendedVideoTrack = track
                 player.vlc?.currentVideoTrackIndex = -1
             }
+            position = entryPosition
             save()
         } else if playing {
             pause()
