@@ -83,6 +83,7 @@ final class BeachSession {
     func resolvePlaylistID(_ id: Int) -> Int { playlistIDs[id] ?? id }
 
     private var states: [Int: FilmState] = [:]
+    private var homeStates: [Int: FilmState] = [:]
     // The evictable home cache may disappear while an offline edit is pending.
     @ObservationIgnored private var continuingBeforeEdits: [Film]?
     private var corrections: [Int: Film] = [:]
@@ -108,7 +109,7 @@ final class BeachSession {
 
     func start() async {
         if let home {
-            self.home = await queue.overlay(home, save: true)
+            self.home = await receivedHome(home)
             await synchronize()
         } else {
             if let cached = await cache.readHome() { home = await queue.overlay(cached) }
@@ -117,6 +118,18 @@ final class BeachSession {
         if client.emby != nil {
             try? await loadPlaylists()
         }
+    }
+
+    private func receivedHome(_ fresh: BeachHome) async -> BeachHome {
+        guard client.emby == nil else { return await queue.overlay(fresh, save: true) }
+        let current = await queue.receivedHome(fresh)
+        guard !erased, !Task.isCancelled else { return current }
+        // Already-visible history rows may outlive a failed page refresh.
+        // Keep server fields separate from equal-version optimistic edits.
+        for film in fresh.continuing + fresh.recent + fresh.recommended {
+            homeStates[film.id] = homeStates[film.id]?.merging(film.state) ?? film.state
+        }
+        return current
     }
 
     func refresh() async {
@@ -128,7 +141,7 @@ final class BeachSession {
         do {
             let fresh = try await client.home()
             guard !erased, !Task.isCancelled else { return }
-            let current = await queue.overlay(fresh, save: true)
+            let current = await receivedHome(fresh)
             guard !erased, !Task.isCancelled else { return }
             home = current
             homeError = nil
@@ -171,8 +184,8 @@ final class BeachSession {
             return film.displayingEmby(corrections[film.id] ?? selections[film.id])
         }
         var item = corrections[film.id] ?? film
-        item.state = film.state
-        if let state = states[film.id] { item.state = film.state.merging(state) }
+        item.state = homeStates[film.id]?.merging(film.state) ?? film.state
+        if let state = states[film.id] { item.state = item.state.merging(state) }
         return item
     }
 

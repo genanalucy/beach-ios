@@ -104,7 +104,7 @@ actor DailyQueue {
     private var records: Records
     private var unreadable: Bool
     private var active: Task<Report, Error>?
-    // A page requested before a sync can arrive after its pending edit is gone.
+    // A page can arrive after a newer home snapshot or sync receipt.
     private var confirmed: [Int: FilmState] = [:]
     // Keep this playback's last confirmed revision across sync batches.
     private var progressReceipts: [Int: (session: UUID, base: Int, version: Int)] = [:]
@@ -215,6 +215,16 @@ actor DailyQueue {
             row.film = overlay(row.film)
             return row
         }
+    }
+
+    func receivedHome(_ home: BeachHome) async -> BeachHome {
+        guard !invalidated else { return BeachHome() }
+        // Record raw server values only. Overlaying pending watched seconds
+        // before remembering them would add the same delta on each request.
+        for film in home.continuing + home.recent + home.recommended {
+            confirmed[film.id] = reconciled(film).state
+        }
+        return await overlay(home, save: true)
     }
 
     func overlay(_ home: BeachHome, save: Bool = false) async -> BeachHome {
@@ -456,14 +466,17 @@ actor DailyQueue {
                 }
             }
             try persist(next)
-            confirmed[change.id] = reply.state
+            // A delayed receipt can acknowledge a favorite while carrying
+            // progress older than the latest home response.
+            let current = confirmed[change.id]?.merging(reply.state) ?? reply.state
+            confirmed[change.id] = current
             recordProgress(change, reply: reply)
             if reply.conflict {
                 report.conflicts += 1
                 if change.edit.field == "progress" { report.progressConflicts.insert(change.id) }
             }
-            report.states[change.id] = reply.state
-            await cache?.update(id: change.id, state: reply.state,
+            report.states[change.id] = current
+            await cache?.update(id: change.id, state: current,
                                 promote: !reply.conflict && change.edit.field == "progress")
         }
         while !records.listChanges.isEmpty {
