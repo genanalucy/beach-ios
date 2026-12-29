@@ -33,7 +33,8 @@ actor VideoPipeline {
 
     private let namespace: String
     private let makeHTTP: @Sendable (URL) -> VideoHTTP
-    private let network = NWPathMonitor()
+    private let network: NWPathMonitor
+    private var warmReads: [UUID: (library: String?, cellular: Bool, task: Task<Void, Never>)] = [:]
     private var prepared: Preparation?
     private var opening: [UUID: (preview: Bool, task: Task<VideoPlayback?, Never>)] = [:]
     private var expiry: Task<Void, Never>?
@@ -55,8 +56,12 @@ actor VideoPipeline {
     init(namespace: String, makeHTTP: @escaping @Sendable (URL) -> VideoHTTP = { VideoHTTP(url: $0) }) {
         self.namespace = namespace
         self.makeHTTP = makeHTTP
-        network.pathUpdateHandler = { _ in }
-        network.start(queue: DispatchQueue(label: "app.beach.video.network"))
+        let monitor = NWPathMonitor()
+        network = monitor
+        monitor.pathUpdateHandler = { [weak self] _ in
+            Task { await self?.recheckWarmReads() }
+        }
+        monitor.start(queue: DispatchQueue(label: "app.beach.video.network"))
     }
 
     deinit {
@@ -91,19 +96,29 @@ actor VideoPipeline {
         (direct ? "direct:" : "server:") + (film.selectedSource?.id ?? "film:\(film.id)")
     }
 
+    private func allowsWarmRead(library: String?, cellular: Bool) -> Bool {
+        let path = network.currentPath
+        return !invalidated && path.status == .satisfied && !path.isConstrained &&
+            cellular == (path.usesInterfaceType(.cellular) || path.isExpensive) &&
+            prefs.allowsDetail(libraryID: library, cellular: cellular)
+    }
+
+    private func recheckWarmReads() {
+        for read in warmReads.values where !allowsWarmRead(library: read.library, cellular: read.cellular) {
+            read.task.cancel()
+        }
+    }
+
     func warm(url: URL, film: Film) async {
         let library = film.selectedSource?.libraryID
         let cellular = metered
-        guard !invalidated, !Task.isCancelled, network.currentPath.status == .satisfied,
-              !network.currentPath.isConstrained, prefs.allowsDetail(libraryID: library, cellular: cellular) else { return }
+        guard !Task.isCancelled, allowsWarmRead(library: library, cellular: cellular) else { return }
         // A tap on Play or another detail can supersede this request during the disk check.
         warming = UUID()
         let token = warming
         guard await VideoDisk.shared.canPrefetch(), token == warming, !Task.isCancelled else { return }
         await discard()
-        guard !Task.isCancelled, token == warming, network.currentPath.status == .satisfied,
-              !network.currentPath.isConstrained, cellular == metered,
-              prefs.allowsDetail(libraryID: library, cellular: cellular) else { return }
+        guard !Task.isCancelled, token == warming, allowsWarmRead(library: library, cellular: cellular) else { return }
         let item = prepare(url: url, source: identity(film, direct: true), film: film, wifiOnly: !cellular)
         prepared = item
         expiry = Task { [weak self] in
@@ -112,13 +127,26 @@ actor VideoPipeline {
         }
         await withTaskCancellationHandler {
             guard let feed = try? await item.task.value, prepared?.id == item.id, !Task.isCancelled else { return }
-            _ = try? await feed.read(0, speculative: true, wifiOnly: !cellular)
+            let changes = NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                Task { await self?.recheckWarmReads() }
+            }
+            defer { NotificationCenter.default.removeObserver(changes) }
+            guard allowsWarmRead(library: library, cellular: cellular) else { return }
+            // A player or preview can claim the feed without reading its first
+            // block. Cancel just this reader and let the feed keep active peers.
+            let read = Task { _ = try? await feed.read(0, speculative: true, wifiOnly: !cellular) }
+            warmReads[item.id] = (library, cellular, read)
+            await read.value
+            warmReads[item.id] = nil
         } onCancel: {
             Task { await self.discard(id: item.id) }
         }
     }
 
     private func discard(id: UUID? = nil) async {
+        if let id { warmReads[id]?.task.cancel() }
         guard let item = prepared, id == nil || item.id == id else { return }
         prepared = nil
         expiry?.cancel()
