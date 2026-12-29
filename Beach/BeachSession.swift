@@ -165,7 +165,8 @@ final class BeachSession {
         do {
             if let store = client.emby {
                 let current = displayed(film)
-                let edited = try await store.apply(change, film: current, playbackReport: playbackReport)
+                let edited = try await store.apply(change, film: current, playbackReport: playbackReport,
+                                                   startingSource: startingSource)
                 guard !erased else { return }
                 corrections[film.id] = nil
                 selections[film.id] = edited
@@ -176,12 +177,8 @@ final class BeachSession {
                     if hidden { home?.recommended.removeAll { $0.id == film.id } }
                 }
                 personalRevision += 1
-                if let source = startingSource, case .progress(let position, let duration, _, _, _) = change {
-                    await store.begin(source, position: position, paused: position >= duration, playbackReport: playbackReport)
-                }
                 if case .progress = change {
-                    // NowPlaying orders local samples. A slow Progress or Stopped
-                    // response must not block the next save, switch or exit.
+                    // NowPlaying orders local samples independently of network responses.
                     Task { await synchronize() }
                 } else {
                     await synchronize()

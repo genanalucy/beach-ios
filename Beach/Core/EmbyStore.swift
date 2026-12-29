@@ -53,7 +53,9 @@ struct SourceEdit: Codable {
     var playback: EmbyPlaybackReport?
     // A replaced stop may have reached Emby even when we lost its response.
     var previousStop: EmbyUserData?
-    // A final stop can also replace a Progress request still on the wire.
+    // Playing and Progress can both be plausible server positions until
+    // the first progress update or stop is acknowledged.
+    var previousStart: EmbyUserData?
     var previousProgress: EmbyUserData?
     var nonce = UUID()
 }
@@ -130,11 +132,19 @@ actor EmbyStore {
     var details: [String: EmbyMovie] = [:]
     var extras: [Int: (FilmExtras, String?)] = [:]
     var checkins: [String: EmbyPlaybackReport] = [:]
-    var queuedStarts: [String: (playback: EmbyPlaybackReport, position: Double, paused: Bool, confirmedStop: Bool)] = [:]
+    struct QueuedStart {
+        let playback: EmbyPlaybackReport
+        let position: Double
+        let paused: Bool
+        let sample: EmbyUserData?
+        var confirmedStop = false
+    }
+    var queuedStarts: [String: QueuedStart] = [:]
     var finishedCheckins: [String: Set<String>] = [:]
     var unconfirmedCheckins = Set<String>()
     var conflictedCheckins = Set<String>()
     var reconciledFilmIDs = Set<Int>()
+    var starting: [String: (playback: EmbyPlaybackReport, task: Task<Void, Error>)] = [:]
     var progressReport: (playback: EmbyPlaybackReport, task: Task<Void, Error>)?
     var stopping: [UUID: (item: String, task: Task<Void, Error>)] = [:]
     var searchText: [Int: String] = [:]
@@ -183,6 +193,7 @@ actor EmbyStore {
         finishedCheckins.removeAll()
         unconfirmedCheckins.removeAll()
         conflictedCheckins.removeAll()
+        for start in starting.values { start.task.cancel() }
         progressReport?.task.cancel()
         for stop in stopping.values { stop.task.cancel() }
     }
