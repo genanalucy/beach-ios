@@ -13,17 +13,31 @@ struct VideoSnapshot: Equatable {
 /// VLC, the thumbnail generator and sequential prefetch share a single request
 /// per block. A seek can move the window without filling the gap it skipped.
 actor VideoFeed {
+    // A cancelled reader must be able to leave even when another reader
+    // still needs the transfer. All completions run on the feed actor.
+    private final class Transfer {
+        var task: Task<Void, Never>?
+        var result: Result<Data, Error>?
+        var waiters: [UUID: CheckedContinuation<Data, Error>] = [:]
+
+        func cancel() { task?.cancel() }
+
+        func remove(_ reader: UUID) {
+            waiters.removeValue(forKey: reader)?.resume(throwing: CancellationError())
+        }
+    }
+
     private final class PendingBlock {
         struct Retry {
-            var task: Task<Data, Error>?
+            var transfer: Transfer?
             var readers = Set<UUID>()
         }
 
-        let initial: Task<Data, Error>
+        let initial: Transfer
         var readers = Set<UUID>()
         var retries: [Bool: Retry] = [:]
 
-        init(_ initial: Task<Data, Error>) { self.initial = initial }
+        init(_ initial: Transfer) { self.initial = initial }
     }
 
     let total: Int64
@@ -87,7 +101,7 @@ actor VideoFeed {
         aheadTask?.cancel()
         for block in pending.values {
             block.initial.cancel()
-            for retry in block.retries.values { retry.task?.cancel() }
+            for retry in block.retries.values { retry.transfer?.cancel() }
         }
         http.cancel()
     }
@@ -100,9 +114,7 @@ actor VideoFeed {
         if offset == 0, let firstBlock { return firstBlock }
         if let data = staging[offset] { return data }
         let existing = pending[offset]
-        let block = existing ?? PendingBlock(Task(priority: speculative ? .utility : .userInitiated) {
-            try await self.load(offset, wifiOnly: wifiOnly, speculative: speculative)
-        })
+        let block = existing ?? PendingBlock(start(offset, wifiOnly: wifiOnly, speculative: speculative))
         pending[offset] = block
         let reader = UUID()
         block.readers.insert(reader)
@@ -113,15 +125,13 @@ actor VideoFeed {
         defer { leave(reader, offset: offset, wifiOnly: wifiOnly) }
         return try await withTaskCancellationHandler {
             let bytes: Data
-            do { bytes = try await block.initial.value }
+            do { bytes = try await wait(for: block.initial, reader: reader) }
             catch {
                 try Task.checkCancellation()
                 guard canRetry, !closed else { throw error }
-                let retry = block.retries[wifiOnly]?.task ?? Task(priority: .userInitiated) {
-                    try await self.load(offset, wifiOnly: wifiOnly)
-                }
-                block.retries[wifiOnly]?.task = retry
-                bytes = try await retry.value
+                let retry = block.retries[wifiOnly]?.transfer ?? start(offset, wifiOnly: wifiOnly)
+                block.retries[wifiOnly]?.transfer = retry
+                bytes = try await wait(for: retry, reader: reader)
             }
             try Task.checkCancellation()
             guard !closed else { throw CancellationError() }
@@ -135,11 +145,32 @@ actor VideoFeed {
     func readerCount(at offset: Int64) -> Int { pending[offset]?.readers.count ?? 0 }
     #endif
 
+    private func start(_ offset: Int64, wifiOnly: Bool, speculative: Bool = false) -> Transfer {
+        let transfer = Transfer()
+        transfer.task = Task(priority: speculative ? .utility : .userInitiated) {
+            let result: Result<Data, Error>
+            do { result = .success(try await self.load(offset, wifiOnly: wifiOnly, speculative: speculative)) }
+            catch { result = .failure(error) }
+            transfer.result = result
+            for waiter in transfer.waiters.values { waiter.resume(with: result) }
+            transfer.waiters.removeAll()
+        }
+        return transfer
+    }
+
+    private func wait(for transfer: Transfer, reader: UUID) async throws -> Data {
+        try Task.checkCancellation()
+        if let result = transfer.result { return try result.get() }
+        return try await withCheckedThrowingContinuation { transfer.waiters[reader] = $0 }
+    }
+
     private func leave(_ reader: UUID, offset: Int64, wifiOnly: Bool) {
         guard let block = pending[offset], block.readers.remove(reader) != nil else { return }
+        block.initial.remove(reader)
+        block.retries[wifiOnly]?.transfer?.remove(reader)
         if block.retries[wifiOnly]?.readers.remove(reader) != nil,
            block.retries[wifiOnly]?.readers.isEmpty == true {
-            block.retries.removeValue(forKey: wifiOnly)?.task?.cancel()
+            block.retries.removeValue(forKey: wifiOnly)?.transfer?.cancel()
         }
         if block.readers.isEmpty {
             pending[offset] = nil
@@ -150,7 +181,8 @@ actor VideoFeed {
     private func load(_ offset: Int64, wifiOnly: Bool, speculative: Bool = false) async throws -> Data {
         if let data = await disk?.read(namespace: namespace, key: key, offset: offset) { return data }
         try Task.checkCancellation()
-        let reply = try await http.get(offset: offset, length: VideoDisk.chunkSize, wifiOnly: wifiOnly)
+        let reply = try await http.get(offset: offset, length: VideoDisk.chunkSize, wifiOnly: wifiOnly,
+                                       version: VideoFileVersion(total: total, validator: validator))
         try Task.checkCancellation()
         guard !closed, reply.total == total, reply.validator == validator,
               Int64(reply.data.count) == min(VideoDisk.chunkSize, total - offset) else {
@@ -196,7 +228,9 @@ actor VideoFeed {
         let next = Self.readWindow(position: position, duration: duration, total: total, limit: limit)
         if let offset = aheadOffset, !next.contains(offset) || self.wifiOnly != wifiOnly {
             aheadTask?.cancel()
-            pending[offset]?.initial.cancel()
+            // A player can still need the partial block after prefetch stops.
+            // Only a network policy change forces it to retry under its own rules.
+            if self.wifiOnly != wifiOnly { pending[offset]?.initial.cancel() }
         }
         window = next
         self.wifiOnly = wifiOnly
@@ -223,7 +257,8 @@ actor VideoFeed {
             guard pending.isEmpty else { return }
             guard await disk.canPrefetch(namespace: namespace, key: key, window: window,
                                          size: min(VideoDisk.chunkSize, total - cursor)) else { return }
-            guard !closed, window.contains(cursor), !Task.isCancelled else { return }
+            // A demand read can take priority while free space is checked.
+            guard !closed, pending.isEmpty, window.contains(cursor), !Task.isCancelled else { return }
             aheadOffset = cursor
             do {
                 let bytes = try await read(cursor, speculative: true, wifiOnly: wifiOnly)

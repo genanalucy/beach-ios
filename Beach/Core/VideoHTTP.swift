@@ -10,6 +10,11 @@ struct VideoReply: Sendable {
     let validator: String
 }
 
+struct VideoFileVersion: Sendable {
+    let total: Int64
+    let validator: String
+}
+
 /// The resolver has already selected the URL. Reuse its connection across
 /// reads, but never follow another redirect or let URLSession cache the response.
 final class VideoHTTP: @unchecked Sendable {
@@ -36,7 +41,8 @@ final class VideoHTTP: @unchecked Sendable {
 
     func cancel() { receiver.cancelAll() }
 
-    func get(offset: Int64, length: Int64, wifiOnly: Bool = false, probe: Bool = false) async throws -> VideoReply {
+    func get(offset: Int64, length: Int64, wifiOnly: Bool = false, probe: Bool = false,
+             version: VideoFileVersion? = nil) async throws -> VideoReply {
         try Task.checkCancellation()
         guard offset >= 0, length > 0, length <= VideoDisk.chunkSize, offset <= Int64.max - length,
               let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme), url.host != nil,
@@ -57,7 +63,8 @@ final class VideoHTTP: @unchecked Sendable {
         let id = task.taskIdentifier
         let reply = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                receiver.start(task, offset: offset, length: length, timeout: timeout, continuation: continuation)
+                receiver.start(task, offset: offset, length: length, version: version,
+                               timeout: timeout, continuation: continuation)
             }
         } onCancel: { [receiver] in
             receiver.fail(id, CancellationError())
@@ -74,6 +81,7 @@ private final class VideoReceiver: NSObject, URLSessionDataDelegate, @unchecked 
         let task: URLSessionDataTask
         let offset: Int64
         let length: Int64
+        let version: VideoFileVersion?
         let continuation: CheckedContinuation<VideoReply, Error>
         var total: Int64 = 0
         var expected: Int = 0
@@ -81,10 +89,12 @@ private final class VideoReceiver: NSObject, URLSessionDataDelegate, @unchecked 
         var validator = ""
         var data = Data()
 
-        init(task: URLSessionDataTask, offset: Int64, length: Int64, continuation: CheckedContinuation<VideoReply, Error>) {
+        init(task: URLSessionDataTask, offset: Int64, length: Int64, version: VideoFileVersion?,
+             continuation: CheckedContinuation<VideoReply, Error>) {
             self.task = task
             self.offset = offset
             self.length = length
+            self.version = version
             self.continuation = continuation
         }
 
@@ -105,6 +115,7 @@ private final class VideoReceiver: NSObject, URLSessionDataDelegate, @unchecked 
             expected = Int(count)
             mime = response.mimeType ?? "application/octet-stream"
             validator = response.value(forHTTPHeaderField: "ETag") ?? response.value(forHTTPHeaderField: "Last-Modified") ?? ""
+            if let version, version.total != total || version.validator != validator { return false }
             data.reserveCapacity(expected)
             return true
         }
@@ -118,7 +129,7 @@ private final class VideoReceiver: NSObject, URLSessionDataDelegate, @unchecked 
     private var received: Int64 = 0
     var downloaded: Int64 { lock.withLock { received } }
 
-    func start(_ task: URLSessionDataTask, offset: Int64, length: Int64, timeout: TimeInterval,
+    func start(_ task: URLSessionDataTask, offset: Int64, length: Int64, version: VideoFileVersion?, timeout: TimeInterval,
                continuation: CheckedContinuation<VideoReply, Error>) {
         let id = task.taskIdentifier
         lock.lock()
@@ -128,7 +139,7 @@ private final class VideoReceiver: NSObject, URLSessionDataDelegate, @unchecked 
             continuation.resume(throwing: CancellationError())
             return
         }
-        pending[id] = Pending(task: task, offset: offset, length: length, continuation: continuation)
+        pending[id] = Pending(task: task, offset: offset, length: length, version: version, continuation: continuation)
         lock.unlock()
         // URLRequest's timeout alone can be extended by a trickle of bytes.
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
