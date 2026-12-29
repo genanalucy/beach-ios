@@ -92,6 +92,7 @@ actor DailyQueue {
         var states: [Int: FilmState] = [:]
         var confirmedStates: [Int: FilmState] = [:]
         var progressConflicts = Set<Int>()
+        var hasPendingProgress = false
         var playlistIDs: [Int: Int] = [:]
         var conflicts = 0
         var pending = 0
@@ -382,6 +383,7 @@ actor DailyQueue {
         }
         guard generation == epoch else { throw CancellationError() }
         report.confirmedStates = report.states
+        report.hasPendingProgress = records.changes.contains { $0.edit.field == "progress" }
         for (id, state) in report.states { report.states[id] = overlay(state, id: id) }
         report.pending = count
         return report

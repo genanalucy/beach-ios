@@ -77,6 +77,8 @@ final class BeachSession {
     func resolvePlaylistID(_ id: Int) -> Int { playlistIDs[id] ?? id }
 
     private var states: [Int: FilmState] = [:]
+    // The evictable home cache may disappear while an offline edit is pending.
+    @ObservationIgnored private var continuingBeforeEdits: [Film]?
     private var corrections: [Int: Film] = [:]
     private var loadingHome = false
     private var indexing: Task<Void,Never>?
@@ -258,6 +260,9 @@ final class BeachSession {
 
     private func updateContinuing(_ film: Film) {
         guard var current = home else { return }
+        if client.emby == nil, continuingBeforeEdits == nil {
+            continuingBeforeEdits = current.continuing
+        }
         current.continuing.removeAll { $0.id == film.id }
         if film.state.resume != nil { current.continuing.insert(film, at: 0) }
         home = current
@@ -317,8 +322,9 @@ final class BeachSession {
                         home?.updateContinuing(updated, promote: false)
                     }
                 }
-                if let saved, var current = home {
-                    for (index, film) in saved.continuing.enumerated() where result.progressConflicts.contains(film.id) {
+                if !result.progressConflicts.isEmpty, var current = home,
+                   let originals = saved?.continuing ?? continuingBeforeEdits {
+                    for (index, film) in originals.enumerated() where result.progressConflicts.contains(film.id) {
                         let restored = displayed(film)
                         guard restored.state.resume != nil, restored.state.pendingPlayback == nil else { continue }
                         current.continuing.removeAll { $0.id == film.id }
@@ -326,6 +332,7 @@ final class BeachSession {
                     }
                     home = current
                 }
+                if !result.hasPendingProgress { continuingBeforeEdits = nil }
                 playlists = await queue.playlists()
                 syncError = result.errorMessage
             } catch {
@@ -435,6 +442,7 @@ final class BeachSession {
 
     func retire() {
         erased = true
+        continuingBeforeEdits = nil
         indexing?.cancel()
         playing = nil
     }
