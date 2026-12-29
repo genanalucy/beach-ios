@@ -1519,6 +1519,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private(set) var startupTimedOut = false
     private var lastTime = Date()
     private var seekStarted: Date?
+    private var staleSeekPositions: Set<Double> = []
     private let seekQueue = DispatchQueue(label: "app.beach.playback.seek", qos: .userInitiated)
     private var queuedSeek: DispatchWorkItem?
     private var lastBytes: (input: Int32, demux: Int32) = (0, 0)
@@ -1578,6 +1579,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         audioRecovery = AudioTrackRecovery()
         watch = WatchMeter()
         seekStarted = nil
+        staleSeekPositions.removeAll()
         resume = 0
         position = request.target
         duration = player.duration
@@ -1796,6 +1798,13 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         guard progress != nil, !ended, !failed, seekable, seconds.isFinite, duration.isFinite, duration > 0 else { return }
         sampleWatch(at: livePosition)
         watch.interrupt(seek: manual)
+        // Both engines can repeat the old time or finish a superseded short seek.
+        if seekStarted != nil {
+            // VLCTime truncates precise targets to whole milliseconds.
+            let prior = player.vlc == nil ? position : (position * 1000).rounded(.down) / 1000
+            staleSeekPositions.insert(prior)
+        }
+        staleSeekPositions.insert(player.position)
         position = min(duration, max(0, seconds))
         resetBuffer()
         seekStarted = Date()
@@ -1831,8 +1840,12 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     private func updateTime(_ seconds: Double) {
         guard seconds >= 0 else { return }
-        if let seekStarted, Date().timeIntervalSince(seekStarted) < 1.25, abs(position - seconds) > 2 { return }
-        seekStarted = nil
+        if let seekStarted {
+            if seconds != position, Date().timeIntervalSince(seekStarted) < 1.25,
+               abs(position - seconds) > 2 || staleSeekPositions.contains(seconds) { return }
+            self.seekStarted = nil
+            staleSeekPositions.removeAll()
+        }
         lastTime = Date()
         if stalled { stalled = false }
         let length = player.duration
