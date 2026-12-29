@@ -141,7 +141,9 @@ extension EmbyStore {
             return newer
         }
         let favorite = !response.hasFavorite || latest.favoriteThrough >= request ? current.favorite : movie.user.favorite
-        if latest.playbackThrough >= request { movie.user = current }
+        if latest.playbackThrough >= request || hasOlderPlaybackDate(movie.user, than: current) {
+            movie.user = current
+        }
         movie.user.favorite = favorite
         movie.user = preservePlayback(movie.user, item: item, current: current,
                                       explicitZero: response.explicitZero && latest.playbackThrough < request)

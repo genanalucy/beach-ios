@@ -343,14 +343,32 @@ extension EmbyStore {
 
     private func favoriteRead(_ user: EmbyUserData, item: String, current: EmbyUserData,
                               echo: Bool) -> EmbyUserData {
-        // A favorite read can echo the position before our last stop.
-        if (user.lastPlayed ?? "").isEmpty,
-           echo || (!user.played && user.playCountMissing == true && user.position < current.position) {
+        // A favorite read can echo the position before a stop, even after a reload.
+        let incomplete = (user.lastPlayed ?? "").isEmpty && !user.played &&
+            user.playCountMissing == true && user.position < current.position
+        if echo || incomplete || hasOlderPlaybackDate(user, than: current) {
             var saved = current
             saved.favorite = user.favorite
             return saved
         }
         return preservePlayback(user, item: item, current: current)
+    }
+
+    func hasOlderPlaybackDate(_ user: EmbyUserData, than current: EmbyUserData) -> Bool {
+        guard let incoming = user.historyDate, let saved = current.historyDate else { return false }
+        // Validate calendar dates separately so comparing Emby ticks never rounds through Date.
+        func valid(_ stamp: String) -> Bool {
+            // Match Android's nanosecond limit and reject malformed offsets such as +03:87.
+            let suffix = #"^(?:\.[0-9]{1,9})?(?:Z|[+-](?:(?:0[0-9]|1[0-7]):[0-5][0-9]|18:00))\z"#
+            guard stamp.dropFirst(19).range(of: suffix, options: .regularExpression) != nil else { return false }
+            let seconds = String(stamp.prefix(19)) + "Z"
+            guard let date = try? Date(seconds, strategy: .iso8601) else { return false }
+            return date.formatted(.iso8601) == seconds
+        }
+        let incomingOrder = playbackOrder(incoming)
+        let savedOrder = playbackOrder(saved)
+        return incomingOrder < savedOrder && !incomingOrder.hasPrefix("!") && !savedOrder.hasPrefix("!") &&
+            valid(incoming) && valid(saved)
     }
 
     func flush() async throws -> Int {
