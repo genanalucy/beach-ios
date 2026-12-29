@@ -355,10 +355,10 @@ struct EmbyClient {
         return (movies, data.int("TotalRecordCount") ?? offset + rows.count + (rows.count == limit ? 1 : 0))
     }
 
-    func movie(id: String) async throws -> EmbyMovie {
+    func movie(id: String) async throws -> (movie: EmbyMovie, explicitZero: Bool) {
         let data = try await json("Users/\(account.userID)/Items/\(id)")
         guard let record = EmbyMovie(data), record.id == id else { throw BeachError("Emby 返回的影片编号不一致。") }
-        return record
+        return (record, data.object("UserData").seconds("PlaybackPositionTicks") == 0)
     }
 
     func userData(id: String) async throws -> EmbyUserData {

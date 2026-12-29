@@ -341,6 +341,17 @@ extension EmbyStore {
         project(id)
     }
 
+    private func favoriteRead(_ user: EmbyUserData, item: String, current: EmbyUserData) -> EmbyUserData {
+        // A favorite read can echo the position before our last stop.
+        if !user.played, (user.lastPlayed ?? "").isEmpty, user.playCountMissing == true,
+           user.position < current.position {
+            var saved = current
+            saved.favorite = user.favorite
+            return saved
+        }
+        return preservePlayback(user, item: item, current: current)
+    }
+
     func flush() async throws -> Int {
         guard !activeSync, !erased else { return 0 }
         activeSync = true
@@ -393,10 +404,14 @@ extension EmbyStore {
             if live && checkins[key] != playback { continue }
             // A catalog or detail refresh can finish during this GET. Recheck
             // the field we are about to write before trusting the older read.
-            if verify, let current = indexedUser(change.item), current != initial {
-                guard let initial else { continue }
-                let changes = UserChanges(current, replacing: initial, field: nil)
-                if change.field == "favorite" ? changes.favorite : changes.playback { continue }
+            if verify, let current = indexedUser(change.item) {
+                if current != initial {
+                    guard let initial else { continue }
+                    let changes = UserChanges(current, replacing: initial, field: nil)
+                    if change.field == "favorite" ? changes.favorite : changes.playback { continue }
+                } else if change.field == "favorite" {
+                    remote = favoriteRead(remote, item: change.item, current: current)
+                }
             }
             let collision: Bool
             switch change.field {

@@ -127,7 +127,8 @@ extension EmbyStore {
             detailReads[item]?.pending -= 1
             if detailReads[item]?.pending == 0 { detailReads[item] = nil }
         }
-        var movie = try await api.movie(id:item)
+        let response = try await api.movie(id:item)
+        var movie = response.movie
         try checkMediaAccess()
         guard generation == epoch, let latest = detailReads[item] else { throw CancellationError() }
         guard let current = indexedUser(item) else {
@@ -142,7 +143,8 @@ extension EmbyStore {
         let favorite = latest.favoriteThrough >= request ? current.favorite : movie.user.favorite
         if latest.playbackThrough >= request { movie.user = current }
         movie.user.favorite = favorite
-        movie.user = preservePlayback(movie.user, item: item, current: current)
+        movie.user = preservePlayback(movie.user, item: item, current: current,
+                                      explicitZero: response.explicitZero && latest.playbackThrough < request)
         detailReads[item]?.applied = request
         recordUserChanges(movie.user, item: item, field: nil, fromDetail: true)
         if details.count >= 200, let key = details.keys.first { details.removeValue(forKey:key) }

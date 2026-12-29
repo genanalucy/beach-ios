@@ -8,6 +8,11 @@ extension EmbyUserData {
     var hasHistory: Bool { played || position > 0 }
     var historyDate: String? { hasHistory ? lastPlayed : nil }
     var hasOnlyPlaybackDate: Bool { !hasHistory && !(lastPlayed ?? "").isEmpty }
+    // A clear removes the date and explicitly resets the count. Missing
+    // playback fields in a partial response cannot erase a known resume.
+    var clearsPlayback: Bool {
+        !hasHistory && (lastPlayed ?? "").isEmpty && playCount == 0 && playCountMissing != true
+    }
 
     func matchesPosition(_ seconds: Double) -> Bool {
         // The reporting tolerance must never hide a reset to zero.
@@ -289,11 +294,17 @@ actor EmbyStore {
     }
     var confirmedCheckins: [String: ConfirmedPlayback] = [:]
 
-    func preservePlayback(_ user: EmbyUserData, item: String, current: EmbyUserData) -> EmbyUserData {
+    func preservePlayback(_ user: EmbyUserData, item: String, current: EmbyUserData,
+                          explicitZero: Bool = false) -> EmbyUserData {
         // A preview and another device seeking to zero can look identical.
         // Keep the known resume on screen, but verify before the next write.
-        if user.hasOnlyPlaybackDate, current.hasHistory {
-            if playbackOrder(user.lastPlayed) > playbackOrder(current.lastPlayed) {
+        if !user.hasHistory, !user.clearsPlayback, current.hasHistory {
+            // An explicit reset between versions must still interrupt the old
+            // player even when the detail omits the count.
+            if explicitZero, !user.hasOnlyPlaybackDate, viewingItems[item]?.stopped != nil {
+                return user
+            }
+            if user.hasOnlyPlaybackDate, playbackOrder(user.lastPlayed) > playbackOrder(current.lastPlayed) {
                 if viewingItems[item]?.stopped != nil {
                     viewingItems[item]?.verifyStop = true
                 }
@@ -549,17 +560,14 @@ actor EmbyStore {
     private func catalogUser(_ incoming: EmbyUserData, item: String) -> EmbyUserData {
         guard let current = indexedUser(item) else { return incoming }
         let fields = indexChanges?[item]
-        if incoming.hasOnlyPlaybackDate, current.hasHistory, fields?.playback != true {
+        if !incoming.hasHistory, !incoming.clearsPlayback, current.hasHistory, fields?.playback != true {
             var saved = preservePlayback(incoming, item: item, current: current)
             if fields?.favorite == true { saved.favorite = current.favorite }
             return saved
         }
-        // A deliberate clear removes the date and explicitly resets the count.
-        let cleared = !incoming.hasHistory && (incoming.lastPlayed ?? "").isEmpty &&
-            incoming.playCount == 0 && incoming.playCountMissing != true
         let older = current.historyDate != incoming.historyDate &&
             playbackOrder(current.historyDate) > playbackOrder(incoming.historyDate)
-        var user = fields?.playback == true || (older && !cleared) ? current : incoming
+        var user = fields?.playback == true || (older && !incoming.clearsPlayback) ? current : incoming
         user.favorite = fields?.favorite == true ? current.favorite : incoming.favorite
         if !conflictedCheckins.isEmpty || viewingItems[item]?.interrupted == true {
             return preservePlayback(user, item: item, current: current)
