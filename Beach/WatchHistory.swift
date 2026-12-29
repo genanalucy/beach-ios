@@ -15,7 +15,7 @@ struct WatchHistory: View {
     init(scope: String = "all") { _scope = State(initialValue: scope) }
 
     private var filter: String { "\(session.id)|\(scope)|\(search)" }
-    private var query: String { "\(session.historyRevision)|\(filter)" }
+    private var query: String { "\(session.visibleHistoryRevision ?? "covered")|\(filter)" }
 
     private var groups: [(day: Date, films: [HistoryItem])] {
         guard !session.erased, loadedFilter == filter else { return [] }
@@ -158,7 +158,7 @@ struct WatchHistory: View {
     }
 
     private func load(reset: Bool) async {
-        guard !session.erased, !Task.isCancelled,
+        guard !session.erased, session.visibleHistoryRevision != nil, !Task.isCancelled,
               reset || (request == nil && more && loadedFilter == filter) else { return }
         let owner = session
         let original = query

@@ -55,6 +55,12 @@ final class BeachSession {
     var notice: String?
     var personalRevision = 0
     var historyRevision: String { "\(revision)|\(personalRevision)" }
+    // The full-screen overlay leaves the history list mounted. Fetch the latest
+    // range once it is visible again, including in floating and stowed modes.
+    var visibleHistoryRevision: String? {
+        if client.emby == nil, playing != nil, playerMode == .fullScreen { return nil }
+        return historyRevision
+    }
 
     struct RecommendationChange: Equatable {
         let id: Int
