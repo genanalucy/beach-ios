@@ -8,11 +8,25 @@ struct VideoReply: Sendable {
     let total: Int64
     let mime: String
     let validator: String
+
+    static func allowsMedia(_ mime: String) -> Bool {
+        let type = mime.lowercased()
+        return !type.hasPrefix("text/") && !type.contains("json") &&
+            !type.contains("mpegurl") && !type.contains("dash+xml")
+    }
 }
 
 struct VideoFileVersion: Sendable {
     let total: Int64
     let validator: String
+    let prefix: Data
+
+    // Compare only the bytes shared by the probe and this response callback.
+    func matches(_ bytes: Data, at offset: Int64) -> Bool {
+        guard offset < prefix.count else { return true }
+        let expected = prefix.dropFirst(Int(offset)).prefix(bytes.count)
+        return bytes.starts(with: expected)
+    }
 }
 
 /// The resolver has already selected the URL. Reuse its connection across
@@ -114,7 +128,10 @@ private final class VideoReceiver: NSObject, URLSessionDataDelegate, @unchecked 
             total = size
             expected = Int(count)
             mime = response.mimeType ?? "application/octet-stream"
-            validator = response.value(forHTTPHeaderField: "ETag") ?? response.value(forHTTPHeaderField: "Last-Modified") ?? ""
+            guard VideoReply.allowsMedia(mime) else { return false }
+            let tag = response.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespaces) ?? ""
+            let modified = response.value(forHTTPHeaderField: "Last-Modified")?.trimmingCharacters(in: .whitespaces)
+            validator = tag.isEmpty ? (modified ?? "") : tag
             if let version, version.total != total || version.validator != validator { return false }
             data.reserveCapacity(expected)
             return true
@@ -186,13 +203,22 @@ private final class VideoReceiver: NSObject, URLSessionDataDelegate, @unchecked 
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         let id = dataTask.taskIdentifier
-        let accepted = lock.withLock {
-            guard let job = pending[id], job.expected > 0, data.count <= job.expected - job.data.count else { return false }
-            job.data.append(data)
+        let failure: URLError.Code? = lock.withLock {
+            guard let job = pending[id], job.expected > 0, data.count <= job.expected - job.data.count else {
+                return .dataLengthExceedsMaximum
+            }
             received += Int64(data.count)
-            return true
+            if let version = job.version, !version.matches(data, at: job.offset + Int64(job.data.count)) {
+                return .badServerResponse
+            }
+            let previousCount = job.data.count
+            job.data.append(data)
+            if job.offset == 0, previousCount < 7, job.data.starts(with: "#EXTM3U".utf8) {
+                return .badServerResponse
+            }
+            return nil
         }
-        if !accepted { fail(id, URLError(.dataLengthExceedsMaximum)) }
+        if let failure { fail(id, URLError(failure)) }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {

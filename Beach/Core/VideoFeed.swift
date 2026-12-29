@@ -45,7 +45,7 @@ actor VideoFeed {
     let key: String
     private let namespace: String
     private let title: String
-    private let validator: String
+    private let version: VideoFileVersion
     private let disk: VideoDisk?
     private let filmID: Int?
     private var confirmed: Bool
@@ -65,14 +65,14 @@ actor VideoFeed {
          title: String, disk: VideoDisk? = .shared, filmID: Int? = nil) throws {
         let bytes = probe.data
         let type = probe.mime.lowercased()
-        guard probe.total > 0, !bytes.isEmpty, !type.contains("mpegurl"), !type.contains("dash+xml"),
-              !type.hasPrefix("text/"), !type.contains("json"), !bytes.starts(with: "#EXTM3U".utf8)
+        guard probe.total > 0, !bytes.isEmpty, VideoReply.allowsMedia(type), !bytes.starts(with: "#EXTM3U".utf8)
         else { throw URLError(.unsupportedURL) }
         if bytes.dropFirst(4).starts(with: "ftyp".utf8) { mime = "video/mp4" }
         else if bytes.starts(with: [0x1a, 0x45, 0xdf, 0xa3]) { mime = "video/x-matroska" }
         else { mime = type }
         total = probe.total
-        validator = probe.validator
+        version = VideoFileVersion(total: probe.total, validator: probe.validator,
+                                   prefix: probe.validator.isEmpty ? bytes : Data())
         // A rotated token should reuse data. A replacement file should not.
         key = beachDigest([source, String(probe.total), probe.validator, bytes.base64EncodedString()].joined(separator: "\n"))
         self.title = title
@@ -179,13 +179,16 @@ actor VideoFeed {
     }
 
     private func load(_ offset: Int64, wifiOnly: Bool, speculative: Bool = false) async throws -> Data {
-        if let data = await disk?.read(namespace: namespace, key: key, offset: offset) { return data }
+        // Older clients could have stored a replacement file under the original probe's key.
+        let size = min(VideoDisk.chunkSize, total - offset)
+        if let data = await disk?.read(namespace: namespace, key: key, offset: offset),
+           Int64(data.count) == size, version.matches(data, at: offset) { return data }
         try Task.checkCancellation()
         let reply = try await http.get(offset: offset, length: VideoDisk.chunkSize, wifiOnly: wifiOnly,
-                                       version: VideoFileVersion(total: total, validator: validator))
+                                       version: version)
         try Task.checkCancellation()
-        guard !closed, reply.total == total, reply.validator == validator,
-              Int64(reply.data.count) == min(VideoDisk.chunkSize, total - offset) else {
+        guard !closed, reply.total == total, reply.validator == version.validator,
+              Int64(reply.data.count) == size else {
             throw URLError(.badServerResponse)
         }
         // VLC returns to the start after reading a trailing MP4 index.
