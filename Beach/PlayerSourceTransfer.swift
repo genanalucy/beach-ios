@@ -28,6 +28,7 @@ final class SourceTransfer: Identifiable {
     let id = UUID()
     let source: BeachSource
     let target: Double
+    let restart: Bool
     let wasPlaying: Bool
     let mode: EmbyPlaybackMode
     var relay: Bool { mode == .relay }
@@ -36,10 +37,11 @@ final class SourceTransfer: Identifiable {
     private(set) var firstPicture = FirstPicture()
     private var cancelled = false
 
-    init(source: BeachSource, target: Double, wasPlaying: Bool, mode: EmbyPlaybackMode, kernel: PlaybackKernel) {
+    init(source: BeachSource, target: Double, restart: Bool, wasPlaying: Bool, mode: EmbyPlaybackMode, kernel: PlaybackKernel) {
         player = PlaybackEngine(kernel: kernel)
         self.source = source
         self.target = target
+        self.restart = restart
         self.wasPlaying = wasPlaying
         self.mode = mode
     }

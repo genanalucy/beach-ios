@@ -152,11 +152,20 @@ private struct NowPlaying: View {
                 if error == nil { close() }
             }) { source in
                 choose = false
-                changed(source, nil, mode)
+                changed(source, nil, mode, false)
             }
             .interactiveDismissDisabled()
         }
         .playerOrientation(orientation, entry: entry, enabled: session.playerMode == .fullScreen)
+        .onDisappear {
+            guard let store = session.client.emby else { return }
+            let id = playbackID
+            let previous = checkIn
+            Task {
+                await previous?.value
+                await store.finishViewing(id)
+            }
+        }
         .onChange(of: choose) { _, presented in
             if !presented { orientation.recheck() }
         }
@@ -238,12 +247,14 @@ private struct NowPlaying: View {
         attempt = UUID()
     }
 
-    private func changed(_ source: BeachSource, _ stream: EmbyStream?, _ preference: EmbyPlaybackMode) {
+    private func changed(_ source: BeachSource, _ stream: EmbyStream?, _ preference: EmbyPlaybackMode, _ restart: Bool) {
         checkedSources = true
         chosen = source
         session.playingSourceID = source.id
         allowSegments = true
-        playbackID = UUID()
+        // A route gets its own Emby report, but only an explicit restart
+        // or a new player starts a separate viewing.
+        if restart { playbackID = UUID() }
         mode = preference
         selected = stream
         failedRoute = nil

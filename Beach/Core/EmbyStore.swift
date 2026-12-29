@@ -183,6 +183,42 @@ actor EmbyStore {
     var finishedCheckins: [String: Set<String>] = [:]
     var unconfirmedCheckins = Set<String>()
     var conflictedCheckins = Set<String>()
+    // Each media version has a separate server report. A single player can
+    // switch versions (or leave and return to an item) within one viewing.
+    struct ViewedItem {
+        var report: EmbyPlaybackReport
+        var stopped: ConfirmedPlayback?
+        var interrupted = false
+    }
+    var viewingID: UUID?
+    var viewingItems: [String: ViewedItem] = [:]
+
+    func registerViewing(_ id: UUID, item: String, report: EmbyPlaybackReport) {
+        if id != viewingID {
+            viewingID = id
+            viewingItems.removeAll()
+        }
+        if viewingItems[item]?.report != report {
+            viewingItems[item] = ViewedItem(report: report, interrupted: viewingItems[item]?.interrupted == true)
+        }
+    }
+
+    func finishViewing(_ id: UUID) {
+        guard id == viewingID else { return }
+        viewingID = nil
+        viewingItems.removeAll()
+    }
+
+    func interruptViewing(item: String, report: EmbyPlaybackReport?) {
+        guard let report, viewingItems[item]?.report == report else { return }
+        viewingItems[item]?.interrupted = true
+    }
+
+    func interrupted(item: String, report: EmbyPlaybackReport?) -> Bool {
+        guard let viewing = viewingItems[item], viewing.report == report else { return false }
+        return viewing.interrupted
+    }
+
     var reconciledFilmIDs = Set<Int>()
     // Keep the last different playback observed during a report, even if a
     // second detail or index page returns the original value before the ack.
@@ -209,6 +245,13 @@ actor EmbyStore {
     func preservePlayback(_ user: EmbyUserData, item: String, current: EmbyUserData) -> EmbyUserData {
         // A stale detail response can echo the old player's position after
         // another device has already displaced it. Still accept its favorite.
+        if let viewing = viewingItems[item], viewing.interrupted, let stop = viewing.stopped,
+           stop.matches(user), !stop.matches(current),
+           (user.historyDate ?? "") <= (current.historyDate ?? "") {
+            var saved = current
+            saved.favorite = user.favorite
+            return saved
+        }
         for (key, baseline) in confirmedCheckins where baseline.item == item {
             let incomingDate = user.historyDate ?? ""
             let currentDate = current.historyDate ?? ""
@@ -233,9 +276,15 @@ actor EmbyStore {
             }
         }
         guard !inFlight else { return }
+        // During a handoff no report is active between the old stop's
+        // acknowledgement and the next version's first qualified sample.
+        if let stop = viewingItems[item]?.stopped, !stop.matches(user) {
+            viewingItems[item]?.interrupted = true
+        }
         for (key, baseline) in confirmedCheckins where baseline.item == item {
             guard let playback = checkins[key], !unconfirmedCheckins.contains(key),
                   !baseline.matches(user), conflictedCheckins.insert(key).inserted else { continue }
+            interruptViewing(item: item, report: playback)
             if let index = local.pending.firstIndex(where: {
                 $0.item == item && $0.field == "progress" && $0.playback == playback
             }) {
@@ -300,6 +349,8 @@ actor EmbyStore {
         finishedCheckins.removeAll()
         unconfirmedCheckins.removeAll()
         conflictedCheckins.removeAll()
+        viewingID = nil
+        viewingItems.removeAll()
         for start in starting.values { start.task.cancel() }
         progressReport?.task.cancel()
         for stop in stopping.values { stop.task.cancel() }
@@ -497,7 +548,7 @@ actor EmbyStore {
             let older = (current.historyDate ?? "") > (incoming.historyDate ?? "")
             if fields?.playback == true || (older && !cleared) { rows[i].movie.user = current }
             rows[i].movie.user.favorite = fields?.favorite == true ? current.favorite : incoming.favorite
-            if !conflictedCheckins.isEmpty {
+            if !conflictedCheckins.isEmpty || viewingItems[item]?.interrupted == true {
                 rows[i].movie.user = preservePlayback(rows[i].movie.user, item: item, current: current)
             }
         }
@@ -510,6 +561,7 @@ actor EmbyStore {
         if full { rebuild(rows) }
         else if !rows.isEmpty { merge(rows) }
         let observedItems = Set(reportReads.values.map(\.item)).union(confirmedCheckins.values.map(\.item))
+            .union(viewingItems.compactMap { $0.value.stopped == nil ? nil : $0.key })
         for item in observedItems {
             if let user = indexedUser(item) { observePlayback(user, item: item) }
         }

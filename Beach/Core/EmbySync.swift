@@ -33,6 +33,10 @@ extension EmbyStore {
         }
         checkins[source.id] = playback
         confirmedCheckins[source.id] = nil
+        if interrupted(item: source.itemID, report: playback) {
+            conflictedCheckins.insert(source.id)
+            return nil
+        }
         conflictedCheckins.remove(source.id)
         unconfirmedCheckins.insert(source.id)
         let change = local.pending.first {
@@ -204,7 +208,7 @@ extension EmbyStore {
             let undoSeen = value.isEmpty && !pref.disliked
             pref.disliked = value == "dislike"
             if value == "seen" || undoSeen { next.played = value == "seen"; field = "played" }
-        case .progress(let position,let duration,_,let watched,_):
+        case .progress(let position,let duration,let session,let watched,_):
             // The first sample precedes begin(). Only reject reports that have
             // already finished, leaving queued stop retries and manual edits alone.
             if let playbackReport, finishedCheckins[source.id]?.contains(playbackReport.sessionID) == true {
@@ -214,9 +218,13 @@ extension EmbyStore {
             pref.watched += max(0,watched ?? 0)
             next.position = min(position,duration)
             next.lastPlayed = ISO8601DateFormatter().string(from:Date())
+            let report = playbackReport ?? checkins[source.id]
+            if let session, let report {
+                registerViewing(session, item: source.itemID, report: report)
+            }
             // Keep local watch time, but don't let this session undo a remote edit.
-            if !conflictedCheckins.contains(source.id) ||
-                (playbackReport != nil && playbackReport != checkins[source.id]) {
+            if !interrupted(item: source.itemID, report: report) && (!conflictedCheckins.contains(source.id) ||
+                (playbackReport != nil && playbackReport != checkins[source.id])) {
                 field = "progress"
             }
         case .history(let completed):
@@ -409,12 +417,16 @@ extension EmbyStore {
                     }
                 }
             } else {
+                if change.field == "progress" {
+                    interruptViewing(item: change.item, report: playback)
+                }
                 if live {
                     queuedStarts[key] = nil
                     conflictedCheckins.insert(key)
                 }
                 if change.isManualPlaybackEdit {
                     for (version, report) in versions where checkins[version] == report {
+                        interruptViewing(item: change.item, report: report)
                         conflictedCheckins.insert(version)
                     }
                     local.pending.removeAll { edit in
@@ -504,6 +516,7 @@ extension EmbyStore {
         if changes.favorite { saved.favorite = latest.favorite }
         let conflict = abs(saved.position - change.target.position) >= 2 || saved.played != change.target.played
         if conflict {
+            interruptViewing(item: change.item, report: change.playback)
             // A later sample (including a queued version switch) inherited
             // the old baseline. Do not authorize it against the new position.
             if let pending = local.pending.first(where: {
@@ -513,6 +526,7 @@ extension EmbyStore {
             }) {
                 let key = pending.item + ":" + pending.source
                 if let playback = pending.playback {
+                    interruptViewing(item: pending.item, report: playback)
                     if checkins[key] == playback { conflictedCheckins.insert(key) }
                     else if queuedStarts[key]?.playback == playback {
                         finishedCheckins[key, default: []].insert(playback.sessionID)
@@ -533,6 +547,9 @@ extension EmbyStore {
             let key = change.item + ":" + change.source
             if let playback = change.playback, checkins[key] == playback {
                 confirmedCheckins[key] = ConfirmedPlayback(item: change.item, user: user)
+            } else if change.field == "progress", let playback = change.playback,
+                      viewingItems[change.item]?.report == playback {
+                viewingItems[change.item]?.stopped = ConfirmedPlayback(item: change.item, user: user)
             }
         }
         commit(user, item: change.item, field: change.field)
