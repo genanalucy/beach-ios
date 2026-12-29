@@ -296,12 +296,13 @@ final class BeachSession {
             syncAgain = false
             pending = await queue.count
             if let store = client.emby {
+                var count = 0
                 do {
                     let before = await store.pendingCount
-                    let count = try await store.flush()
-                    conflicts += count
+                    try await store.flush(counting: &count)
                     if before > 0 { syncError = nil }
                 } catch { syncError = readableError(error) }
+                conflicts += count
                 let changed = await store.takeReconciledFilms()
                 if !erased, !changed.isEmpty {
                     for film in changed { rememberSelection(film) }

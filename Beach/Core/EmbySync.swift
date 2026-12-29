@@ -341,10 +341,15 @@ extension EmbyStore {
         project(id)
     }
 
-    private func favoriteRead(_ user: EmbyUserData, item: String, current: EmbyUserData) -> EmbyUserData {
+    private func favoriteRead(_ user: EmbyUserData, item: String, current: EmbyUserData,
+                              beforeWrite: EmbyUserData?) -> EmbyUserData {
         // A favorite read can echo the position before our last stop.
-        if !user.played, (user.lastPlayed ?? "").isEmpty, user.playCountMissing == true,
-           user.position < current.position {
+        let echo = beforeWrite.map {
+            user.hasHistory && user.matchesStop($0) && user.playCountMissing != true &&
+                $0.playCountMissing != true && user.playCount == $0.playCount
+        } ?? false
+        if (user.lastPlayed ?? "").isEmpty,
+           echo || (!user.played && user.playCountMissing == true && user.position < current.position) {
             var saved = current
             saved.favorite = user.favorite
             return saved
@@ -353,17 +358,31 @@ extension EmbyStore {
     }
 
     func flush() async throws -> Int {
-        guard !activeSync, !erased else { return 0 }
+        var conflicts = 0
+        try await flush(counting: &conflicts)
+        return conflicts
+    }
+
+    // Conflicts already reconciled must survive a later retryable failure.
+    func flush(counting conflicts: inout Int) async throws {
+        guard !activeSync, !erased else { return }
         activeSync = true
         defer { activeSync = false }
-        var conflicts = 0
-        while let first = local.pending.first {
+        var deferred: [String: EmbyClient.IncompleteRead] = [:]
+        var awaitingStart = Set<String>()
+        var beforeWrites: [String: EmbyUserData] = [:]
+        func eligible(_ edit: SourceEdit) -> Bool {
+            if awaitingStart.contains(edit.item), edit.field != "favorite" { return false }
+            guard let missing = deferred[edit.item] else { return true }
+            return missing == .playback && edit.field == "favorite"
+        }
+        while let first = local.pending.first(where: eligible) {
             guard !erased else { throw CancellationError() }
             try Task.checkCancellation()
             // A pending start or stop only orders playback edits to its own item.
             let blocked = starting[first.item] != nil || stopping[first.nonce] != nil
             let change = blocked && first.field != "favorite" ? local.pending.first { edit in
-                starting[edit.item] == nil && !stopping.values.contains { $0.item == edit.item }
+                eligible(edit) && starting[edit.item] == nil && !stopping.values.contains { $0.item == edit.item }
             } ?? first : first
             if change.field != "favorite", let start = starting[change.item] {
                 if (try? await start.task.value) == true { conflicts += 1 }
@@ -393,17 +412,28 @@ extension EmbyStore {
             let live = active != nil && active == playback && change.field == "progress"
             if change.field == "progress", let queued = queuedStarts[key], queued.playback == playback, !live {
                 // The player has saved its first sample but has not called begin yet.
-                return conflicts
+                awaitingStart.insert(change.item)
+                continue
             }
             let initial = indexedUser(change.item)
+            // Only the next check may echo this item's previous playback write.
+            let beforeWrite = beforeWrites.removeValue(forKey: change.item)
             var remote = change.before
             let verify = !live || (unconfirmedCheckins.contains(key) && queuedStarts[key]?.confirmedStop != true)
             if verify {
-                remote = try await api.userData(id: change.item, fallbackFavorite: initial?.favorite ?? change.before.favorite,
-                                                verifying: change.field == "favorite" ? nil : change.before)
+                do {
+                    remote = try await api.userData(id: change.item, fallbackFavorite: initial?.favorite ?? change.before.favorite,
+                                                    verifying: change.field == "favorite" ? nil : change.before)
+                } catch let missing as EmbyClient.IncompleteRead {
+                    guard !erased else { throw CancellationError() }
+                    try Task.checkCancellation()
+                    // A sparse record only blocks this item's dependent fields for this pass.
+                    deferred[change.item] = missing
+                    continue
+                }
             }
             guard !erased else { throw CancellationError() }
-            guard local.pending.first(where: { $0.item == change.item })?.nonce == change.nonce else { continue }
+            guard local.pending.first(where: { $0.item == change.item && eligible($0) })?.nonce == change.nonce else { continue }
             if live && checkins[key] != playback { continue }
             // A catalog or detail refresh can finish during this GET. Recheck
             // the field we are about to write before trusting the older read.
@@ -413,7 +443,7 @@ extension EmbyStore {
                     let changes = UserChanges(current, replacing: initial, field: nil)
                     if change.field == "favorite" ? changes.favorite : changes.playback { continue }
                 } else if change.field == "favorite" {
-                    remote = favoriteRead(remote, item: change.item, current: current)
+                    remote = favoriteRead(remote, item: change.item, current: current, beforeWrite: beforeWrite)
                 }
             }
             let collision: Bool
@@ -462,6 +492,7 @@ extension EmbyStore {
                         }
                     }
                 }
+                if change.field != "favorite" { beforeWrites[change.item] = remote }
                 change.apply(to:&remote)
                 // A later offline session was recorded against the pre-clear state.
                 // Compare it with the result of our own write, then check Emby again.
@@ -513,7 +544,9 @@ extension EmbyStore {
             }
             try acknowledge(change, user: remote, refresh: refresh, accepted: !collision)
         }
-        return conflicts
+        if local.pending.contains(where: { deferred[$0.item] != nil && !eligible($0) }) {
+            throw BeachError("无法确认当前播放记录，稍后再同步。")
+        }
     }
 
     private func reportProgress(_ change: SourceEdit, key: String, playback: EmbyPlaybackReport,

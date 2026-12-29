@@ -380,17 +380,20 @@ struct EmbyClient {
         return (record.movie, record.hasFavorite, data.object("UserData").seconds("PlaybackPositionTicks") == 0)
     }
 
+    enum IncompleteRead: Error { case userData, playback }
+
     func userData(id: String, fallbackFavorite: Bool, verifying prior: EmbyUserData?) async throws -> EmbyUserData {
         let data = try await json("Users/\(account.userID)/Items/\(id)")
-        guard data.string("Id") == id, let user = data["UserData"] as? EmbyJSON else {
+        guard data.string("Id") == id else {
             throw BeachError("无法确认当前账号的 Emby 播放记录。")
         }
+        guard let user = data["UserData"] as? EmbyJSON else { throw IncompleteRead.userData }
         let remote = EmbyUserData(user, favorite: user.optionalFlag("IsFavorite") ?? fallbackFavorite)
         // A sparse GET cannot confirm that another device cleared a known resume.
         if let prior, prior.position > 0 || prior.played,
            !remote.played, (remote.lastPlayed ?? "").isEmpty, remote.playCountMissing == true || remote.playCount != 0,
            user.seconds("PlaybackPositionTicks") == nil {
-            throw BeachError("无法确认当前播放记录，稍后再同步。")
+            throw IncompleteRead.playback
         }
         return remote
     }
