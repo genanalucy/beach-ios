@@ -636,7 +636,11 @@ extension EmbyStore {
         let latest = indexedUser(change.item) ?? current
         let changes = UserChanges(latest, replacing: current, field: nil)
         var saved = changes.playback ? latest : checked ?? reportReads[change.nonce]?.changed ?? latest
-        if changes.favorite { saved.favorite = latest.favorite }
+        if !changes.playback, let checked, let conflict = reportReads[change.nonce]?.changed,
+           !conflict.matchesStop(initial), !conflict.matchesStop(change.target) {
+            saved = preservingConflict(checked, observed: conflict, baseline: initial, report: change.target)
+        }
+        if changes.favorite || checked == nil { saved.favorite = latest.favorite }
         let conflict = !saved.matchesPosition(change.target.position) || saved.played != change.target.played
         if conflict {
             interruptViewing(item: change.item, report: change.playback)

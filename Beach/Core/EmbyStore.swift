@@ -606,7 +606,27 @@ actor EmbyStore {
         return user
     }
 
-    private func fetchRows(_ selections: [EmbyLibrary], since: Date?, epoch: Int) async throws
+    // While switching versions, a rejected delta may already have exposed a
+    // conflict. A sparse full page or an echo of the report cannot undo it.
+    // The successful read alone supplies favorites and catalog membership.
+    func preservingConflict(_ incoming: EmbyUserData, observed: EmbyUserData,
+                            baseline: EmbyUserData, report: EmbyUserData?) -> EmbyUserData {
+        guard !incoming.clearsPlayback else { return incoming }
+        let echo = [baseline, report].compactMap { $0 }.contains { sample in
+            sample.matchesStop(incoming) && playbackOrder(incoming.historyDate) <= playbackOrder(sample.historyDate)
+        }
+        let older = observed.clearsPlayback ? hasOlderPlaybackDate(incoming, than: baseline)
+                                           : hasOlderPlaybackDate(incoming, than: observed)
+        guard !incoming.hasHistory || older || (echo && !hasOlderPlaybackDate(observed, than: incoming)) else {
+            return incoming
+        }
+        var user = observed
+        user.favorite = incoming.favorite
+        return user
+    }
+
+    private func fetchRows(_ selections: [EmbyLibrary], since: Date?, epoch: Int,
+                           conflicts: inout [String: EmbyUserData]) async throws
         -> (rows: [IndexedMovie], clears: [String: String]) {
         let changes: [EmbyClient.IndexChange?] = since == nil ? [nil] : [.metadata, .user]
         var rows = [IndexedMovie]()
@@ -636,6 +656,13 @@ actor EmbyStore {
                         if !read.hasFavorite {
                             movie.user.favorite = previous?.favorite ?? indexedUser(movie.id)?.favorite ?? false
                         }
+                        if since == nil, !conflicts.isEmpty, let conflict = conflicts[movie.id],
+                           observed.contains(movie.id), indexChanges?[movie.id]?.playback != true,
+                           let baseline = indexedUser(movie.id) {
+                            let report = local.pending.first { $0.item == movie.id && $0.field == "progress" }
+                            movie.user = preservingConflict(movie.user, observed: previous ?? conflict, baseline: baseline,
+                                                            report: report?.previousStop)
+                        }
                         // The next library can echo playback from before this clear.
                         // Keep the comparison local until every page has succeeded.
                         if movie.user.clearsPlayback {
@@ -650,7 +677,13 @@ actor EmbyStore {
                         }
                         if observed.contains(movie.id), movie.user.hasHistory || movie.user.hasOnlyPlaybackDate ||
                             movie.user.playCountMissing != true {
-                            observePlayback(catalogUser(movie.user, item: movie.id, cleared: clears[movie.id]), item: movie.id)
+                            let user = catalogUser(movie.user, item: movie.id, cleared: clears[movie.id])
+                            if since != nil, user.hasHistory || user.clearsPlayback,
+                               let baseline = indexedUser(movie.id), !baseline.matchesStop(user),
+                               conflicts[movie.id].map({ !hasOlderPlaybackDate(user, than: $0) }) ?? true {
+                                conflicts[movie.id] = user
+                            }
+                            observePlayback(user, item: movie.id)
                         }
                         if let previous, olderPlayback(movie.user, than: previous) ||
                             (!movie.user.hasHistory && !movie.user.clearsPlayback &&
@@ -702,11 +735,12 @@ actor EmbyStore {
         }
         var rows: [IndexedMovie]
         let clears: [String: String]
+        var conflicts: [String: EmbyUserData] = [:]
         do {
-            (rows, clears) = try await fetchRows(selections, since: since, epoch: epoch)
+            (rows, clears) = try await fetchRows(selections, since: since, epoch: epoch, conflicts: &conflicts)
         } catch let error as BeachError where since != nil && error.status == 400 {
             since = nil
-            (rows, clears) = try await fetchRows(selections, since: nil, epoch: epoch)
+            (rows, clears) = try await fetchRows(selections, since: nil, epoch: epoch, conflicts: &conflicts)
         }
         guard generation == epoch else { throw CancellationError() }
         try Task.checkCancellation()
