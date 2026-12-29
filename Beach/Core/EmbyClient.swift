@@ -28,6 +28,8 @@ struct EmbyUserData: Codable, Equatable {
     var played = false
     var position: Double = 0
     var playCount = 0
+    // Preserve the numeric cache format, but distinguish omitted counts from explicit zeroes.
+    var playCountMissing: Bool?
     var lastPlayed: String?
 }
 
@@ -119,7 +121,8 @@ private extension EmbyUserData {
         favorite = row.flag("IsFavorite")
         played = row.flag("Played")
         position = row.seconds("PlaybackPositionTicks") ?? 0
-        playCount = row.int("PlayCount") ?? 0
+        if let count = row.int("PlayCount") { playCount = count }
+        else { playCountMissing = true }
         lastPlayed = row.string("LastPlayedDate")
     }
 }

@@ -60,6 +60,23 @@ struct EmbyLocal: Codable {
     var pending: [SourceEdit] = []
     var base = EmbyPersonal()
     var version = 0
+
+    // Older queues can contain a failed stop followed by a manual history edit.
+    // Only progress preceding that edit is obsolete. Later viewing remains valid.
+    mutating func discardSupersededProgress() {
+        var history = [String: Int]()
+        var obsolete = Set<UUID>()
+        for index in pending.indices.reversed() {
+            let edit = pending[index]
+            if edit.field == "history" {
+                history[edit.item] = index
+            } else if edit.field == "progress", let target = history[edit.item] {
+                pending[target].before = edit.before
+                obsolete.insert(edit.nonce)
+            }
+        }
+        if !obsolete.isEmpty { pending.removeAll { obsolete.contains($0.nonce) } }
+    }
 }
 
 struct IndexedMovie: Codable {
@@ -113,7 +130,7 @@ actor EmbyStore {
     var conflictedCheckins = Set<String>()
     var reconciledFilmIDs = Set<Int>()
     var progressReport: (playback: EmbyPlaybackReport, task: Task<Void, Error>)?
-    var stopping: [UUID: Task<Void, Error>] = [:]
+    var stopping: [UUID: (item: String, task: Task<Void, Error>)] = [:]
     var searchText: [Int: String] = [:]
     var ranking: (seed: Int, hidden: Bool, related: Int?, follows: [BeachFollow], rows: [(Int,String)])?
     private var reconciled: Date?
@@ -135,6 +152,7 @@ actor EmbyStore {
         let file = root.appendingPathComponent("account.json")
         if let bytes = try? Data(contentsOf: file), let value = try? JSONDecoder().decode(EmbyLocal.self, from: bytes) {
             local = value
+            local.discardSupersededProgress()
         } else { local = EmbyLocal() }
     }
 
@@ -158,7 +176,7 @@ actor EmbyStore {
         unconfirmedCheckins.removeAll()
         conflictedCheckins.removeAll()
         progressReport?.task.cancel()
-        for task in stopping.values { task.cancel() }
+        for stop in stopping.values { stop.task.cancel() }
     }
 
     func purge() async {
