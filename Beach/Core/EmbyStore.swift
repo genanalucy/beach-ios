@@ -184,8 +184,26 @@ actor EmbyStore {
     var unconfirmedCheckins = Set<String>()
     var conflictedCheckins = Set<String>()
     var reconciledFilmIDs = Set<Int>()
-    var starting: [String: (playback: EmbyPlaybackReport, task: Task<Void, Error>)] = [:]
-    var progressReport: (playback: EmbyPlaybackReport, task: Task<Void, Error>)?
+    // Keep the last different playback observed during a report, even if a
+    // second detail or index page returns the original value before the ack.
+    struct ReportRead {
+        let item: String
+        let initial: EmbyUserData
+        var changed: EmbyUserData?
+    }
+    var reportReads: [UUID: ReportRead] = [:]
+
+    func observePlayback(_ user: EmbyUserData, item: String) {
+        for (key, read) in reportReads where read.item == item {
+            if UserChanges(user, replacing: read.initial, field: nil).playback {
+                reportReads[key]?.changed = user
+            }
+        }
+    }
+
+    // A conflicting start or progress invalidates a stop waiting behind it.
+    var starting: [String: (playback: EmbyPlaybackReport, task: Task<Bool, Error>)] = [:]
+    var progressReport: (playback: EmbyPlaybackReport, task: Task<Bool, Error>)?
     var stopping: [UUID: (item: String, task: Task<Void, Error>)] = [:]
     var searchText: [Int: String] = [:]
     var ranking: (seed: Int, hidden: Bool, related: Int?, follows: [BeachFollow], rows: [(Int,String)])?
@@ -441,6 +459,9 @@ actor EmbyStore {
         reconciled = snapshot.reconciled
         if full { rebuild(rows) }
         else if !rows.isEmpty { merge(rows) }
+        for read in reportReads.values {
+            if let user = indexedUser(read.item) { observePlayback(user, item: read.item) }
+        }
         return full || !rows.isEmpty
     }
 
