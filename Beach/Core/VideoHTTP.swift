@@ -131,7 +131,13 @@ private final class VideoReceiver: NSObject, URLSessionDataDelegate, @unchecked 
             guard VideoReply.allowsMedia(mime) else { return false }
             let tag = response.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespaces) ?? ""
             let modified = response.value(forHTTPHeaderField: "Last-Modified")?.trimmingCharacters(in: .whitespaces)
-            validator = tag.isEmpty ? (modified ?? "") : tag
+            // A weak tag can survive a byte-level change. Include the date in
+            // both the range check and the disk key when the server supplies it.
+            if tag.hasPrefix("W/"), let modified, !modified.isEmpty {
+                validator = tag + "\n" + modified
+            } else {
+                validator = tag.isEmpty ? (modified ?? "") : tag
+            }
             if let version, version.total != total || version.validator != validator { return false }
             data.reserveCapacity(expected)
             return true

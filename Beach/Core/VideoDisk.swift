@@ -29,6 +29,7 @@ actor VideoDisk {
         var info: Metadata
         var parts: [Int64: Date] = [:]
         var modified: Date?
+        var verifiedPrefix = false
         var bytes: Int64 { parts.keys.reduce(0) { $0 + info.length(at: $1) } }
 
         init(_ info: Metadata) { self.info = info }
@@ -75,16 +76,48 @@ actor VideoDisk {
         }
     }
 
-    func read(namespace: String, key: String, offset: Int64) -> Data? {
+    func read(namespace: String, key: String, offset: Int64, version: VideoFileVersion? = nil) -> Data? {
         let id = Source(namespace: namespace, key: key)
         guard id.valid, !Task.isCancelled, (try? load()) != nil,
               let movie = movies[id], movie.parts[offset] != nil else { return nil }
+        if let version {
+            guard version.total == movie.info.total else {
+                try? remove(namespace: namespace, key: key)
+                return nil
+            }
+            // A player may seek straight to the index at the end of an old mixed file.
+            // The key includes the probe, so verify its prefix once per stored first block.
+            if offset != 0, !movie.verifiedPrefix, movie.parts[0] != nil {
+                let head = folder(id).appendingPathComponent("0")
+                if validFile(head, size: movie.info.length(at: 0)) {
+                    guard let file = try? FileHandle(forReadingFrom: head) else { return nil }
+                    defer { try? file.close() }
+                    guard let prefix = try? file.read(upToCount: version.prefix.count),
+                          prefix.count == version.prefix.count else { return nil }
+                    guard prefix == version.prefix else {
+                        try? remove(namespace: namespace, key: key)
+                        return nil
+                    }
+                    movie.verifiedPrefix = true
+                } else {
+                    // The OS may have reclaimed only this block since the last scan.
+                    try? evict(id, offset: 0)
+                }
+            }
+        }
         let url = folder(id).appendingPathComponent(String(offset))
         let size = movie.info.length(at: offset)
         guard validFile(url, size: size), let data = try? Data(contentsOf: url),
               data.count == size else {
             try? evict(id, offset: offset)
             return nil
+        }
+        if offset == 0, let version {
+            guard version.matches(data, at: 0) else {
+                try? remove(namespace: namespace, key: key)
+                return nil
+            }
+            movie.verifiedPrefix = true
         }
         let now = Date()
         movie.parts[offset] = now
@@ -154,6 +187,7 @@ actor VideoDisk {
             }
             try persist(data, to: dir.appendingPathComponent(String(offset)))
             let movie = movies[id] ?? Movie(info)
+            if offset == 0 { movie.verifiedPrefix = false }
             if movie.parts.updateValue(Date(), forKey: offset) == nil { used += size }
             movie.modified = modified(dir)
             movies[id] = movie

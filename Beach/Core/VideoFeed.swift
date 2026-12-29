@@ -71,8 +71,8 @@ actor VideoFeed {
         else if bytes.starts(with: [0x1a, 0x45, 0xdf, 0xa3]) { mime = "video/x-matroska" }
         else { mime = type }
         total = probe.total
-        version = VideoFileVersion(total: probe.total, validator: probe.validator,
-                                   prefix: probe.validator.isEmpty ? bytes : Data())
+        // A server can reuse a validator even when the probe bytes have changed.
+        version = VideoFileVersion(total: probe.total, validator: probe.validator, prefix: bytes)
         // A rotated token should reuse data. A replacement file should not.
         key = beachDigest([source, String(probe.total), probe.validator, bytes.base64EncodedString()].joined(separator: "\n"))
         self.title = title
@@ -181,8 +181,8 @@ actor VideoFeed {
     private func load(_ offset: Int64, wifiOnly: Bool, speculative: Bool = false) async throws -> Data {
         // Older clients could have stored a replacement file under the original probe's key.
         let size = min(VideoDisk.chunkSize, total - offset)
-        if let data = await disk?.read(namespace: namespace, key: key, offset: offset),
-           Int64(data.count) == size, version.matches(data, at: offset) { return data }
+        if let data = await disk?.read(namespace: namespace, key: key, offset: offset, version: version),
+           Int64(data.count) == size { return data }
         try Task.checkCancellation()
         let reply = try await http.get(offset: offset, length: VideoDisk.chunkSize, wifiOnly: wifiOnly,
                                        version: version)
