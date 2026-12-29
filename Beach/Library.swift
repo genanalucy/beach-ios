@@ -254,7 +254,10 @@ private struct NowPlaying: View {
     }
 
     private func changed(_ source: BeachSource, _ stream: EmbyStream?, _ preference: EmbyPlaybackMode, _ restart: Bool) {
-        checkedSources = true
+        // A chooser can outlive a catalog refresh. Resolve its explicit item
+        // against the current index before opening a new stream.
+        if stream == nil { film = session.displayed(film).selecting(source) }
+        checkedSources = stream != nil
         chosen = source
         session.playingSourceID = source.id
         allowSegments = true

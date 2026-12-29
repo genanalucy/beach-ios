@@ -477,6 +477,26 @@ actor EmbyStore {
         try? EmbyIndex(file: indexFile).write(rows.filter { $0.movie.id == item }, replacing: false)
     }
 
+    private var observedPlaybackItems: Set<String> {
+        Set(reportReads.values.map(\.item)).union(confirmedCheckins.values.map(\.item))
+            .union(viewingItems.compactMap { $0.value.stopped == nil ? nil : $0.key })
+    }
+
+    private func catalogUser(_ incoming: EmbyUserData, item: String) -> EmbyUserData {
+        guard let current = indexedUser(item) else { return incoming }
+        let fields = indexChanges?[item]
+        // A deliberate clear removes the date and explicitly resets the count.
+        let cleared = !incoming.hasHistory && (incoming.lastPlayed ?? "").isEmpty &&
+            incoming.playCount == 0 && incoming.playCountMissing != true
+        let older = (current.historyDate ?? "") > (incoming.historyDate ?? "")
+        var user = fields?.playback == true || (older && !cleared) ? current : incoming
+        user.favorite = fields?.favorite == true ? current.favorite : incoming.favorite
+        if !conflictedCheckins.isEmpty || viewingItems[item]?.interrupted == true {
+            return preservePlayback(user, item: item, current: current)
+        }
+        return user
+    }
+
     private func fetchRows(_ selections: [EmbyLibrary], since: Date?, epoch: Int) async throws -> [IndexedMovie] {
         let changes: [EmbyClient.IndexChange?] = since == nil ? [nil] : [.metadata, .user]
         var rows = [IndexedMovie]()
@@ -491,8 +511,15 @@ actor EmbyStore {
                     let page = try await api.movies(libraryID: library.id, offset: start, limit: 300,
                                                     change: change, since: since)
                     guard generation == epoch else { throw CancellationError() }
+                    try Task.checkCancellation()
+                    // A later library may fail. Protect an active player as soon as
+                    // we see a conflict without publishing an incomplete catalog.
+                    let observed = observedPlaybackItems
                     for var movie in page.items {
                         guard seen.insert(movie.id).inserted else { continue }
+                        if observed.contains(movie.id), movie.user.hasHistory || movie.user.playCountMissing != true {
+                            observePlayback(catalogUser(movie.user, item: movie.id), item: movie.id)
+                        }
                         movie.overview = nil
                         movie.backdropTags = Array(movie.backdropTags.prefix(1))
                         let row = IndexedMovie(library: library, movie: movie)
@@ -545,32 +572,25 @@ actor EmbyStore {
         try Task.checkCancellation()
         let full = since == nil
         for i in rows.indices {
-            let item = rows[i].movie.id
-            guard let current = indexedUser(item) else { continue }
-            let fields = indexChanges?[item]
-            let incoming = rows[i].movie.user
-            // A deliberate clear removes the date and explicitly resets the
-            // count. An omitted count alone cannot invalidate dated progress.
-            let cleared = !incoming.hasHistory && (incoming.lastPlayed ?? "").isEmpty &&
-                incoming.playCount == 0 && incoming.playCountMissing != true
-            let older = (current.historyDate ?? "") > (incoming.historyDate ?? "")
-            if fields?.playback == true || (older && !cleared) { rows[i].movie.user = current }
-            rows[i].movie.user.favorite = fields?.favorite == true ? current.favorite : incoming.favorite
-            if !conflictedCheckins.isEmpty || viewingItems[item]?.interrupted == true {
-                rows[i].movie.user = preservePlayback(rows[i].movie.user, item: item, current: current)
-            }
+            rows[i].movie.user = catalogUser(rows[i].movie.user, item: rows[i].movie.id)
         }
         if selections.count > 1 { reconcileLibraries(in: &rows, full: full) }
         let snapshot = EmbyIndex.Snapshot(updated: started, reconciled: full ? started : reconciled)
         try EmbyIndex(file: indexFile).write(rows, replacing: full, snapshot: snapshot)
+        // A detail can start during this refresh and finish after its commit.
+        // Protect only fields changed by the successfully persisted catalog.
+        if !detailReads.isEmpty {
+            for row in rows where detailReads[row.movie.id] != nil {
+                guard let previous = indexedUser(row.movie.id) else { continue }
+                detailReads[row.movie.id]?.record(UserChanges(row.movie.user, replacing: previous, field: nil))
+            }
+        }
         if full { try? FileManager.default.removeItem(at: legacyFile) }
         lastIndex = snapshot.updated
         reconciled = snapshot.reconciled
         if full { rebuild(rows) }
         else if !rows.isEmpty { merge(rows) }
-        let observedItems = Set(reportReads.values.map(\.item)).union(confirmedCheckins.values.map(\.item))
-            .union(viewingItems.compactMap { $0.value.stopped == nil ? nil : $0.key })
-        for item in observedItems {
+        for item in observedPlaybackItems {
             if let user = indexedUser(item) { observePlayback(user, item: item) }
         }
         return full || !rows.isEmpty

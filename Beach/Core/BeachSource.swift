@@ -13,6 +13,7 @@ extension Film {
         var copy = self
         copy.sourceKey = source.id
         copy.explicitSource = true
+        if let state = sourceStates?[source.id] { copy.state = state }
         return copy
     }
 
