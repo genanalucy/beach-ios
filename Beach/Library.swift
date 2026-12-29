@@ -282,15 +282,7 @@ private struct NowPlaying: View {
         guard duration > 0 else { return }
         let position = ended ? duration : min(seconds, duration)
         let snapshot = item
-        if !hours.isEmpty {
-            Task {
-                do {
-                    try await session.viewing.record(filmID: snapshot.id, title: snapshot.title,
-                                                     tags: snapshot.tags, hours: hours)
-                    session.viewingRevision += 1
-                } catch is CancellationError {} catch { session.notice = "观影统计保存失败。" }
-            }
-        }
+        session.recordViewing(for: snapshot, hours: hours)
         let id = playbackID
         // Only the first qualified progress sample starts an Emby session.
         let start = activeSource == nil ? chosen : nil

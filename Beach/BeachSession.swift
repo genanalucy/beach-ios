@@ -18,6 +18,7 @@ final class BeachSession {
     let videoNamespace: String
     let videos: VideoPipeline
     let viewing: ViewingStore
+    @ObservationIgnored private var viewingWrite: Task<Void, Never>?
     var viewingRevision = 0
     var markerRevision = 0
     var momentRevision = 0
@@ -328,6 +329,21 @@ final class BeachSession {
         try await refreshFollows()
     }
 
+    func recordViewing(for film: Film, hours: [Date: Double]) {
+        guard !erased, !hours.isEmpty else { return }
+        // Register each interval before returning to the player. Logout drains the chain.
+        let previous = viewingWrite
+        viewingWrite = Task { [id = film.id, title = film.title, tags = film.tags] in
+            await previous?.value
+            do {
+                try await viewing.record(filmID: id, title: title, tags: tags, hours: hours)
+                if !erased { viewingRevision += 1 }
+            } catch is CancellationError {} catch {
+                if !erased { notice = "观影统计保存失败。" }
+            }
+        }
+    }
+
     func retire() {
         erased = true
         indexing?.cancel()
@@ -337,6 +353,8 @@ final class BeachSession {
     func disconnect() async {
         await client.emby?.invalidate()
         await links.invalidate()
+        await viewingWrite?.value
+        viewingWrite = nil
         await viewing.invalidate()
         await queue.invalidate()
         await cache.invalidate()
