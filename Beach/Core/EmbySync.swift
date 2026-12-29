@@ -254,7 +254,7 @@ extension EmbyStore {
                 // before an ambiguous date has been checked with Emby.
                 if session == viewingID, let prior = viewingItems[source.itemID],
                    prior.verifyStop, prior.report != report {
-                    verifyStop = prior.stopped?.matches(before) == true
+                    verifyStop = prior.stopped?.matchesStop(before) == true
                 }
                 registerViewing(session, item: source.itemID, report: report)
             }
@@ -401,15 +401,12 @@ extension EmbyStore {
             let collision: Bool
             switch change.field {
             case "favorite": collision = remote.favorite != change.before.favorite
-            case "progress" where change.followsConfirmedStop == true &&
-                                  remote.played == change.before.played &&
-                                  (remote.position * 10_000_000).rounded() == (change.before.position * 10_000_000).rounded():
-                // The server can timestamp our successful stop independently.
-                collision = false
             case "progress" where change.previousStop.map({ matchesReport($0, remote) }) == true ||
                                   change.previousStart.map({ matchesReport($0, remote) }) == true ||
                                   change.previousProgress.map({ matchesReport($0, remote) }) == true:
                 collision = false
+            case "progress" where change.followsConfirmedStop == true:
+                collision = !remote.matchesStop(change.before)
             default: collision = !samePlaybackDate(remote.lastPlayed, change.before.lastPlayed) ||
                 !remote.matchesPosition(change.before.position) || remote.played != change.before.played ||
                 (change.isManualPlaybackEdit && remote.playCountMissing != true &&
@@ -597,7 +594,7 @@ extension EmbyStore {
                 confirmedCheckins[key] = ConfirmedPlayback(item: change.item, user: user)
             } else if change.field == "progress", let playback = change.playback,
                       viewingItems[change.item]?.report == playback {
-                viewingItems[change.item]?.stopped = ConfirmedPlayback(item: change.item, user: user)
+                viewingItems[change.item]?.stopped = user
             }
         }
         commit(user, item: change.item, field: change.field)
@@ -628,8 +625,7 @@ extension EmbyStore {
 
     private func matchesReport(_ sample: EmbyUserData, _ remote: EmbyUserData) -> Bool {
         sample.lastPlayed != nil && samePlaybackDate(sample.lastPlayed, remote.lastPlayed) &&
-            (sample.position * 10_000_000).rounded() == (remote.position * 10_000_000).rounded() &&
-            sample.played == remote.played &&
+            sample.matchesStop(remote) &&
             (sample.playCountMissing == true || remote.playCountMissing == true || sample.playCount == remote.playCount)
     }
 

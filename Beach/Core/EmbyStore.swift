@@ -13,6 +13,13 @@ extension EmbyUserData {
         // The reporting tolerance must never hide a reset to zero.
         (position == 0) == (seconds == 0) && abs(position - seconds) < 2
     }
+
+    // A stopped player no longer advances. Only an exact tick and Played
+    // match can explain its position, even if Emby assigned a different date.
+    func matchesStop(_ other: EmbyUserData) -> Bool {
+        played == other.played &&
+            (position * 10_000_000).rounded() == (other.position * 10_000_000).rounded()
+    }
 }
 
 func beachDigest(_ text: String) -> String {
@@ -222,7 +229,7 @@ actor EmbyStore {
     // switch versions (or leave and return to an item) within one viewing.
     struct ViewedItem {
         var report: EmbyPlaybackReport
-        var stopped: ConfirmedPlayback?
+        var stopped: EmbyUserData?
         var verifyStop = false
         var interrupted = false
     }
@@ -304,7 +311,7 @@ actor EmbyStore {
         // A stale detail response can echo the old player's position after
         // another device has already displaced it. Still accept its favorite.
         if let viewing = viewingItems[item], viewing.interrupted, let stop = viewing.stopped,
-           stop.matches(user), !stop.matches(current),
+           stop.matchesStop(user), !stop.matchesStop(current),
            playbackOrder(user.historyDate) <= playbackOrder(current.historyDate) {
             var saved = current
             saved.favorite = user.favorite
@@ -336,7 +343,7 @@ actor EmbyStore {
         guard !inFlight else { return }
         // During a handoff no report is active between the old stop's
         // acknowledgement and the next version's first qualified sample.
-        if let stop = viewingItems[item]?.stopped, !stop.matches(user) {
+        if let stop = viewingItems[item]?.stopped, !stop.matchesStop(user) {
             viewingItems[item]?.interrupted = true
         }
         for (key, baseline) in confirmedCheckins where baseline.item == item {
