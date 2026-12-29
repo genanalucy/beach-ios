@@ -398,7 +398,10 @@ extension EmbyStore {
             let initial = indexedUser(change.item)
             var remote = change.before
             let verify = !live || (unconfirmedCheckins.contains(key) && queuedStarts[key]?.confirmedStop != true)
-            if verify { remote = try await api.userData(id:change.item) }
+            if verify {
+                remote = try await api.userData(id: change.item, fallbackFavorite: initial?.favorite ?? change.before.favorite,
+                                                verifying: change.field == "favorite" ? nil : change.before)
+            }
             guard !erased else { throw CancellationError() }
             guard local.pending.first(where: { $0.item == change.item })?.nonce == change.nonce else { continue }
             if live && checkins[key] != playback { continue }
@@ -568,7 +571,7 @@ extension EmbyStore {
         guard let initial, let current = indexedUser(change.item),
               observed?.changed != nil || observed?.needsVerification == true ||
               UserChanges(current, replacing: initial, field: nil).playback else { return nil }
-        let checked = try? await api.userData(id: change.item)
+        let checked = try? await api.userData(id: change.item, fallbackFavorite: current.favorite, verifying: current)
         guard !erased else { throw CancellationError() }
         let latest = indexedUser(change.item) ?? current
         let changes = UserChanges(latest, replacing: current, field: nil)

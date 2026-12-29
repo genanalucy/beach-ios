@@ -98,9 +98,15 @@ private extension Dictionary where Key == String, Value == Any {
         return s?.isEmpty == false ? s : nil
     }
 
-    func flag(_ key: String) -> Bool {
-        ["1", "true"].contains(string(key)?.lowercased() ?? "")
+    func optionalFlag(_ key: String) -> Bool? {
+        switch string(key)?.lowercased() {
+        case "1", "true": return true
+        case "0", "false": return false
+        default: return nil
+        }
     }
+
+    func flag(_ key: String) -> Bool { optionalFlag(key) == true }
 
     func int(_ key: String) -> Int? { string(key).flatMap(Int.init) }
     func seconds(_ key: String) -> Double? {
@@ -117,8 +123,8 @@ private extension Dictionary where Key == String, Value == Any {
 }
 
 private extension EmbyUserData {
-    init(_ row: EmbyJSON) {
-        favorite = row.flag("IsFavorite")
+    init(_ row: EmbyJSON, favorite: Bool) {
+        self.favorite = favorite
         played = row.flag("Played")
         position = row.seconds("PlaybackPositionTicks") ?? 0
         if let count = row.int("PlayCount") { playCount = count }
@@ -157,7 +163,7 @@ private extension EmbySource {
 }
 
 private extension EmbyMovie {
-    init?(_ row: EmbyJSON) {
+    init?(_ row: EmbyJSON, favorite: Bool) {
         guard let key = row.string("Id"), let title = row.string("Name") else { return nil }
         id = key
         name = title
@@ -186,7 +192,7 @@ private extension EmbyMovie {
         width = row.int("Width") ?? sources.first?.width
         height = row.int("Height") ?? sources.first?.height
         duration = row.seconds("RunTimeTicks") ?? sources.first?.duration
-        user = EmbyUserData(row.object("UserData"))
+        user = EmbyUserData(row.object("UserData"), favorite: favorite)
         rating = row.string("CommunityRating").flatMap(Double.init).flatMap { $0.isFinite ? $0 : nil }
         presentationKey = row.string("PresentationUniqueKey")
         size = (row.string("Size") ?? row.rows("MediaSources").first?.string("Size")).flatMap(Int64.init)
@@ -338,8 +344,21 @@ struct EmbyClient {
         case user = "MinDateLastSavedForUser"
     }
 
+    // Presence belongs to this response, never to a cached movie or queued edit.
+    struct MovieRead {
+        let movie: EmbyMovie
+        let hasFavorite: Bool
+
+        fileprivate init?(_ row: EmbyJSON) {
+            let favorite = row.object("UserData").optionalFlag("IsFavorite")
+            guard let movie = EmbyMovie(row, favorite: favorite ?? false) else { return nil }
+            self.movie = movie
+            hasFavorite = favorite != nil
+        }
+    }
+
     func movies(libraryID: String, offset: Int, limit: Int,
-                change: IndexChange? = nil, since: Date? = nil) async throws -> (items: [EmbyMovie], total: Int) {
+                change: IndexChange? = nil, since: Date? = nil) async throws -> (items: [MovieRead], total: Int) {
         guard !libraryID.isEmpty, offset >= 0, limit > 0 else { throw BeachError("请选择一个 Emby 媒体库。") }
         var params = [
             "ParentId":libraryID, "Recursive":"true", "IncludeItemTypes":"Movie",
@@ -350,23 +369,30 @@ struct EmbyClient {
         if let change, let since { params[change.rawValue] = ISO8601DateFormatter().string(from: since) }
         let data = try await json("Users/\(account.userID)/Items", params: params)
         guard let rows = data["Items"] as? [EmbyJSON] else { throw BeachError("Emby 未返回影片列表。") }
-        let movies = rows.compactMap(EmbyMovie.init)
+        let movies = rows.compactMap(MovieRead.init)
         guard rows.count == movies.count else { throw BeachError("Emby 影片列表缺少编号或片名。") }
         return (movies, data.int("TotalRecordCount") ?? offset + rows.count + (rows.count == limit ? 1 : 0))
     }
 
-    func movie(id: String) async throws -> (movie: EmbyMovie, explicitZero: Bool) {
+    func movie(id: String) async throws -> (movie: EmbyMovie, hasFavorite: Bool, explicitZero: Bool) {
         let data = try await json("Users/\(account.userID)/Items/\(id)")
-        guard let record = EmbyMovie(data), record.id == id else { throw BeachError("Emby 返回的影片编号不一致。") }
-        return (record, data.object("UserData").seconds("PlaybackPositionTicks") == 0)
+        guard let record = MovieRead(data), record.movie.id == id else { throw BeachError("Emby 返回的影片编号不一致。") }
+        return (record.movie, record.hasFavorite, data.object("UserData").seconds("PlaybackPositionTicks") == 0)
     }
 
-    func userData(id: String) async throws -> EmbyUserData {
+    func userData(id: String, fallbackFavorite: Bool, verifying prior: EmbyUserData?) async throws -> EmbyUserData {
         let data = try await json("Users/\(account.userID)/Items/\(id)")
         guard data.string("Id") == id, let user = data["UserData"] as? EmbyJSON else {
             throw BeachError("无法确认当前账号的 Emby 播放记录。")
         }
-        return EmbyUserData(user)
+        let remote = EmbyUserData(user, favorite: user.optionalFlag("IsFavorite") ?? fallbackFavorite)
+        // A sparse GET cannot confirm that another device cleared a known resume.
+        if let prior, prior.position > 0 || prior.played,
+           !remote.played, (remote.lastPlayed ?? "").isEmpty, remote.playCountMissing == true || remote.playCount != 0,
+           user.seconds("PlaybackPositionTicks") == nil {
+            throw BeachError("无法确认当前播放记录，稍后再同步。")
+        }
+        return remote
     }
 
     func image(id: String, tag: String? = nil, width: Int = 600) async throws -> Data {

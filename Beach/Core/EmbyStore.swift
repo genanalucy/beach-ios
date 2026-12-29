@@ -541,7 +541,7 @@ actor EmbyStore {
             let epoch = generation
             let page = try await api.movies(libraryID: first.id, offset: 0, limit: 100)
             guard epoch == generation else { throw CancellationError() }
-            rebuild(page.items.map { IndexedMovie(library: first, movie: $0) })
+            rebuild(page.items.map { IndexedMovie(library: first, movie: $0.movie) })
         }
         missingIndex = false
     }
@@ -557,6 +557,11 @@ actor EmbyStore {
             .union(viewingItems.compactMap { $0.value.stopped == nil ? nil : $0.key })
     }
 
+    private func olderPlayback(_ user: EmbyUserData, than other: EmbyUserData) -> Bool {
+        !user.clearsPlayback && user.historyDate != other.historyDate &&
+            playbackOrder(user.historyDate) < playbackOrder(other.historyDate)
+    }
+
     private func catalogUser(_ incoming: EmbyUserData, item: String) -> EmbyUserData {
         guard let current = indexedUser(item) else { return incoming }
         let fields = indexChanges?[item]
@@ -565,9 +570,7 @@ actor EmbyStore {
             if fields?.favorite == true { saved.favorite = current.favorite }
             return saved
         }
-        let older = current.historyDate != incoming.historyDate &&
-            playbackOrder(current.historyDate) > playbackOrder(incoming.historyDate)
-        var user = fields?.playback == true || (older && !incoming.clearsPlayback) ? current : incoming
+        var user = fields?.playback == true || olderPlayback(incoming, than: current) ? current : incoming
         user.favorite = fields?.favorite == true ? current.favorite : incoming.favorite
         if !conflictedCheckins.isEmpty || viewingItems[item]?.interrupted == true {
             return preservePlayback(user, item: item, current: current)
@@ -578,8 +581,8 @@ actor EmbyStore {
     private func fetchRows(_ selections: [EmbyLibrary], since: Date?, epoch: Int) async throws -> [IndexedMovie] {
         let changes: [EmbyClient.IndexChange?] = since == nil ? [nil] : [.metadata, .user]
         var rows = [IndexedMovie]()
+        var positions = [String: Int]()
         for library in selections {
-            var positions = [String: Int]()
             for change in changes {
                 var start = 0
                 var seen = Set<String>()
@@ -593,16 +596,31 @@ actor EmbyStore {
                     // A later library may fail. Protect an active player as soon as
                     // we see a conflict without publishing an incomplete catalog.
                     let observed = observedPlaybackItems
-                    for var movie in page.items {
+                    for read in page.items {
+                        var movie = read.movie
                         guard seen.insert(movie.id).inserted else { continue }
+                        // Metadata, user changes and other libraries can contain
+                        // different fields for the same item in one refresh.
+                        let prior = positions[movie.id]
+                        let previous = prior.map { rows[$0].movie.user }
+                        if !read.hasFavorite {
+                            movie.user.favorite = previous?.favorite ?? indexedUser(movie.id)?.favorite ?? false
+                        }
                         if observed.contains(movie.id), movie.user.hasHistory || movie.user.hasOnlyPlaybackDate ||
                             movie.user.playCountMissing != true {
                             observePlayback(catalogUser(movie.user, item: movie.id), item: movie.id)
                         }
+                        if let previous, olderPlayback(movie.user, than: previous) ||
+                            (!movie.user.hasHistory && !movie.user.clearsPlayback &&
+                             (previous.hasHistory || previous.clearsPlayback)) {
+                            let favorite = movie.user.favorite
+                            movie.user = previous
+                            movie.user.favorite = favorite
+                        }
                         movie.overview = nil
                         movie.backdropTags = Array(movie.backdropTags.prefix(1))
                         let row = IndexedMovie(library: library, movie: movie)
-                        if let i = positions[movie.id] { rows[i] = row }
+                        if let i = prior, rows[i].library.id == library.id { rows[i] = row }
                         else { positions[movie.id] = rows.count; rows.append(row) }
                     }
                     start += page.items.count

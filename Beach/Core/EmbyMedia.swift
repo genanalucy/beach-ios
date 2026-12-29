@@ -140,7 +140,7 @@ extension EmbyStore {
             guard let newer = details[item] else { throw CancellationError() }
             return newer
         }
-        let favorite = latest.favoriteThrough >= request ? current.favorite : movie.user.favorite
+        let favorite = !response.hasFavorite || latest.favoriteThrough >= request ? current.favorite : movie.user.favorite
         if latest.playbackThrough >= request { movie.user = current }
         movie.user.favorite = favorite
         movie.user = preservePlayback(movie.user, item: item, current: current,
