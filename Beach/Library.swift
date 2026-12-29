@@ -163,18 +163,18 @@ private struct NowPlaying: View {
         .task { try? await session.loadPlaylists() }
         .task(id: attempt) {
             guard !choose else { return }
-            if !checkedSources, let store = session.client.emby {
-                let updated = await store.playbackFilm(film)
-                guard !Task.isCancelled else { return }
-                checkedSources = true
-                film = updated
-                chosen = updated.selectedSource
-                if updated.playbackSources.count > 1 && BeachSource.shouldAsk && updated.explicitSource != true {
-                    choose = true
-                    return
-                }
-            }
             do {
+                if !checkedSources, session.client.emby != nil {
+                    let updated = try await session.playbackFilm(film)
+                    guard !Task.isCancelled else { return }
+                    checkedSources = true
+                    film = updated
+                    chosen = updated.selectedSource
+                    if updated.playbackSources.count > 1 && BeachSource.shouldAsk && updated.explicitSource != true {
+                        choose = true
+                        return
+                    }
+                }
                 let client = session.client
                 let link: URL
                 if let source = chosen, let store = client.emby {

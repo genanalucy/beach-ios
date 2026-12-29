@@ -91,14 +91,37 @@ extension EmbyStore {
     }
 
     func detailMovie(_ item: String, refresh: Bool = false) async throws -> EmbyMovie {
+        try checkMediaAccess()
         if !refresh, let value = details[item] { return value }
-        let movie = try await api.movie(id:item)
-        guard itemGroups[item] != nil else {
+        let epoch = generation
+        var reads = detailReads[item] ?? DetailReads()
+        reads.pending += 1
+        reads.issued += 1
+        let request = reads.issued
+        detailReads[item] = reads
+        defer {
+            detailReads[item]?.pending -= 1
+            if detailReads[item]?.pending == 0 { detailReads[item] = nil }
+        }
+        var movie = try await api.movie(id:item)
+        try checkMediaAccess()
+        guard generation == epoch, let latest = detailReads[item] else { throw CancellationError() }
+        guard let current = indexedUser(item) else {
             throw BeachError("影片不在当前选库范围内")
         }
+        // A later detail may already have won. Otherwise apply only the fields
+        // that were not confirmed independently while this request was in flight.
+        if latest.applied > request {
+            guard let newer = details[item] else { throw CancellationError() }
+            return newer
+        }
+        let favorite = latest.favoriteThrough >= request ? current.favorite : movie.user.favorite
+        if latest.playbackThrough >= request { movie.user = current }
+        movie.user.favorite = favorite
+        detailReads[item]?.applied = request
         if details.count >= 200, let key = details.keys.first { details.removeValue(forKey:key) }
         details[item] = movie
-        commit(movie.user, item: item, sources: movie.sources)
+        updateItem(movie.user, item: item, sources: movie.sources)
         return movie
     }
 
@@ -145,8 +168,12 @@ extension EmbyStore {
     }
 
     func loadExtras(_ id: Int) async throws -> FilmExtras {
+        try checkMediaAccess()
         guard let source = primary(id), let indexed = row(for:source) else { throw BeachError("影片不可用") }
+        let epoch = generation
         let movie = (try? await detailMovie(source.itemID)) ?? indexed.movie
+        try checkMediaAccess()
+        guard generation == epoch else { throw CancellationError() }
         return FilmExtras(director: movie.director, summary: movie.overview,
                           stills: max(0, movie.backdropTags.count - 1),
                           hasLandscape: !movie.backdropTags.isEmpty, releaseDate: movie.releaseDate,

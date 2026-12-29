@@ -159,6 +159,37 @@ final class BeachSession {
         await cache.remember(film)
     }
 
+    func detail(id: Int) async throws -> Film {
+        let film = try await client.detail(id: id)
+        guard let store = client.emby else { return film }
+        return try await refreshSelection(film, from: store)
+    }
+
+    func playbackFilm(_ film: Film) async throws -> Film {
+        guard let store = client.emby else { return film }
+        let updated = await store.playbackFilm(film)
+        return try await refreshSelection(updated, from: store)
+    }
+
+    private func refreshSelection(_ film: Film, from store: EmbyStore) async throws -> Film {
+        // An edit or reconciliation may have completed during the detail request.
+        let inContinuing = home?.continuing.contains { $0.id == film.id }
+        let (current, continuing) = try await store.selection(id: film.id, inContinuing: inContinuing)
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        corrections[film.id] = nil
+        selections[film.id] = current
+        if let continuing {
+            home?.continuing = continuing
+        } else if let index = home?.continuing.firstIndex(where: { $0.id == film.id }) {
+            home?.continuing[index] = current
+        }
+        let refreshed = film.displayingEmby(current)
+        if film.explicitSource == true, !refreshed.playbackSources.contains(where: { $0.id == film.sourceKey }) {
+            throw BeachError("该片源已不在当前媒体库中。")
+        }
+        return refreshed
+    }
+
     func edit(_ change: DailyEdit, for film: Film, startingSource: BeachSource? = nil,
               playbackReport: EmbyPlaybackReport? = nil) async {
         guard !erased else { return }

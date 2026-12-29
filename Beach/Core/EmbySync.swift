@@ -243,7 +243,15 @@ extension EmbyStore {
         return cards[id] ?? film
     }
 
-    func commit(_ user: EmbyUserData, item: String, sources: [EmbySource] = []) {
+    func commit(_ user: EmbyUserData, item: String, field: String? = nil) {
+        // A second toggle can return to the original value before an old GET finishes.
+        if detailReads[item] != nil, let previous = indexedUser(item) {
+            detailReads[item]?.record(user, replacing: previous, field: field)
+        }
+        updateItem(user, item: item)
+    }
+
+    func updateItem(_ user: EmbyUserData, item: String, sources: [EmbySource] = []) {
         guard let id = itemGroups[item], var rows = groups[id] else { return }
         // The index has one row per library, but Emby stores user data per item.
         for index in rows.indices where rows[index].movie.id == item {
@@ -425,7 +433,7 @@ extension EmbyStore {
     }
 
     private func acknowledge(_ change: SourceEdit, user: EmbyUserData, refresh: Bool, accepted: Bool = true) throws {
-        commit(user, item: change.item)
+        commit(user, item: change.item, field: change.field)
         // A queued seen toggle must compare with our own successful stop or
         // progress, without adopting another device's conflicting position.
         if accepted, change.field == "progress" || change.field == "history",
@@ -472,7 +480,7 @@ extension EmbyStore {
         return normalized(lhs) == normalized(rhs)
     }
 
-    private func indexedUser(_ item: String) -> EmbyUserData? {
+    func indexedUser(_ item: String) -> EmbyUserData? {
         guard let id = itemGroups[item] else { return nil }
         return groups[id]?.first { $0.movie.id == item }?.movie.user
     }

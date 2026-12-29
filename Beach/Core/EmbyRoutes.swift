@@ -1,6 +1,18 @@
 import Foundation
 
 extension EmbyStore {
+    private func continuingFilms() -> [Film] {
+        Array(viewed().lazy.filter { $0.state.resume != nil }.prefix(20))
+    }
+
+    func selection(id: Int, inContinuing: Bool?) throws -> (Film, [Film]?) {
+        guard !erased else { throw CancellationError() }
+        guard let current = cards[id] else { throw BeachError("该影片不在当前媒体库内。") }
+        // Rebuild the top twenty only if the film entered or left the list.
+        let membershipChanged = inContinuing.map { $0 != (current.state.resume != nil) } ?? false
+        return (current, membershipChanged ? continuingFilms() : nil)
+    }
+
     func jsonObject(_ object: Any) throws -> Data { try JSONSerialization.data(withJSONObject: object) }
 
     func route(_ path: String, _ p: [String:String], body: Data?) async throws -> Data {
@@ -15,8 +27,7 @@ extension EmbyStore {
         switch action {
         case "home":
             try await hydrate()
-            let current = viewed().filter { $0.state.resume != nil }
-            return try encode.encode(BeachHome(continuing: Array(current.prefix(20)), recent: Array(all.prefix(20)),
+            return try encode.encode(BeachHome(continuing: continuingFilms(), recent: Array(all.prefix(20)),
                 recommended: suggestions(seed:0,limit:20,offset:0).items))
         case "library", "discover-films":
             return try encode.encode(browse(p,offset:offset,limit:limit))
@@ -36,11 +47,15 @@ extension EmbyStore {
             return try encode.encode(BeachFacets(actors:names("actor"),studios:names("studio"),tags:names("tag"),
                                                  series:names("series"),hasMore:more))
         case "item":
+            guard !erased else { throw CancellationError() }
             guard let card = cards[id] else { throw BeachError("该影片不在当前媒体库内。") }
             if let source = card.embySources?.first(where: { $0.id == card.sourceKey }) {
-                _ = try? await detailMovie(source.itemID, refresh:true)
+                do { _ = try await detailMovie(source.itemID, refresh: true) }
+                catch is CancellationError { throw CancellationError() }
+                catch { /* Keep the local card available offline. */ }
             }
-            return try encode.encode(cards[id] ?? card)
+            guard !erased, !Task.isCancelled, let current = cards[id] else { throw CancellationError() }
+            return try encode.encode(current)
         case "detail-extras": return try encode.encode(try await loadExtras(id))
         case "detail-image": return try await picture(id,index:Int(p["index"] ?? "") ?? 0)
         case "related":

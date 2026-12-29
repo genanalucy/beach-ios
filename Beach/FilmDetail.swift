@@ -373,7 +373,7 @@ struct FilmDetail: View {
             loaded = item
         }
         do {
-            let detail = try await session.client.detail(id: initial.id)
+            let detail = try await session.detail(id: initial.id)
             guard !Task.isCancelled else { return }
             await session.cache.remember(detail)
             loaded = await session.queue.overlay(detail)

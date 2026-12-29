@@ -18,9 +18,19 @@ extension Film {
 
     func displayingEmby(_ updated: Film?) -> Film {
         var value = updated ?? self
-        if value.playbackSources.count < playbackSources.count {
-            value.embySources = embySources
-            value.sourceStates = sourceStates?.merging(value.sourceStates ?? [:]) { _, new in new }
+        // PlaybackInfo can expose versions absent from the index. Keep them
+        // only for an indexed item and use that item's current Emby user data.
+        if updated != nil {
+            for source in playbackSources where !value.playbackSources.contains(where: { $0.id == source.id }) {
+                guard let sibling = value.playbackSources.first(where: { $0.itemID == source.itemID }),
+                      var state = value.sourceStates?[sibling.id] else { continue }
+                if let duration = source.duration, duration > 0 {
+                    state.duration = duration
+                    state.leaveRatio = state.position / duration
+                }
+                value.embySources?.append(source)
+                value.sourceStates?[source.id] = state
+            }
         }
         if explicitSource == true, let key = sourceKey {
             value.sourceKey = key

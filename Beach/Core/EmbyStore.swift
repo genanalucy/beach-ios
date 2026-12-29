@@ -130,6 +130,22 @@ actor EmbyStore {
     private(set) var historyDates: [Int: String] = [:]
     var ordered: [Int] = []
     var details: [String: EmbyMovie] = [:]
+    // Keep ordering information only while detail reads overlap writes or each other.
+    struct DetailReads {
+        var pending = 0
+        var issued = 0
+        var applied = 0
+        var favoriteThrough = 0
+        var playbackThrough = 0
+
+        mutating func record(_ user: EmbyUserData, replacing previous: EmbyUserData, field: String?) {
+            var playback = previous
+            if field == "favorite" || previous.favorite != user.favorite { favoriteThrough = issued }
+            playback.favorite = user.favorite
+            if (field != nil && field != "favorite") || playback != user { playbackThrough = issued }
+        }
+    }
+    var detailReads: [String: DetailReads] = [:]
     var extras: [Int: (FilmExtras, String?)] = [:]
     var checkins: [String: EmbyPlaybackReport] = [:]
     struct QueuedStart {
