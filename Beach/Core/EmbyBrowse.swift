@@ -74,9 +74,17 @@ extension EmbyStore {
 
     private func lastOrder(_ id: Int) -> String { historyDates[id]?.order ?? "" }
 
+    func historyIDs() -> [Int] {
+        guard !erased else { return [] }
+        if let historyOrder { return historyOrder }
+        var ids = ordered.filter { cards[$0].map(hasHistory) == true }
+        ids.sort { lastOrder($0) > lastOrder($1) }
+        historyOrder = ids
+        return ids
+    }
+
     func viewed() -> [Film] {
-        all.filter(hasHistory)
-            .sorted { lastOrder($0.id) > lastOrder($1.id) }
+        historyIDs().compactMap { cards[$0] }
     }
 
     func suggestions(seed: Int, limit: Int, offset: Int, hidden: Bool = false, related: Film? = nil) -> LibraryPage {

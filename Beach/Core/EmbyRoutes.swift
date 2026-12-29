@@ -2,7 +2,7 @@ import Foundation
 
 extension EmbyStore {
     private func continuingFilms() -> [Film] {
-        Array(viewed().lazy.filter { $0.state.resume != nil }.prefix(20))
+        Array(historyIDs().lazy.compactMap { self.cards[$0] }.filter { $0.state.resume != nil }.prefix(20))
     }
 
     func card(for source: BeachSource) -> Film? {
@@ -91,14 +91,22 @@ extension EmbyStore {
         case "history":
             let scope = p["scope"] ?? "all"
             let terms = EmbySearchTerms(q)
-            let rows = viewed().filter { f in
-                (terms.isEmpty || terms.matches(searchText[f.id] ?? searchable(f))) &&
-                    (scope == "completed" ? watched(f) : (scope == "unfinished" ? f.state.resume != nil : true))
+            let ids = historyIDs()
+            let rows: [Int]
+            if terms.isEmpty && scope == "all" {
+                rows = ids
+            } else {
+                rows = ids.filter { id in
+                    guard let f = cards[id] else { return false }
+                    return (terms.isEmpty || terms.matches(searchText[id] ?? searchable(f))) &&
+                        (scope == "completed" ? watched(f) : (scope == "unfinished" ? f.state.resume != nil : true))
+                }
             }
             let fmt = ISO8601DateFormatter()
             let dates = ISO8601DateFormatter()
             dates.formatOptions = [.withInternetDateTime,.withFractionalSeconds]
-            let page = rows.dropFirst(offset).prefix(limit).map { f -> HistoryItem in
+            let page = rows.dropFirst(offset).prefix(limit).compactMap { id -> HistoryItem? in
+                guard let f = cards[id] else { return nil }
                 let value = last(f.id)
                 let time = (dates.date(from:value) ?? fmt.date(from:value))?.timeIntervalSince1970
                 return HistoryItem(film:f,lastPlayed:time,completed:watched(f),playCount:plays(f.id))

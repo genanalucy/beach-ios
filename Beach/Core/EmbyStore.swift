@@ -128,6 +128,8 @@ actor EmbyStore {
     var groups: [Int: [IndexedMovie]] = [:]
     var cards: [Int: Film] = [:]
     private(set) var historyDates: [Int: (raw: String, order: String)] = [:]
+    // Cache IDs only. Favorites, sources and resume positions always come from cards.
+    var historyOrder: [Int]?
     private let utcSeconds = ISO8601DateFormatter()
 
     // Compare UTC whole seconds plus the original decimal digits. Converting
@@ -378,6 +380,7 @@ actor EmbyStore {
         for write in writes { _ = try? writePlayerEvent(write, localOnly: true) }
         generation += 1
         erased = true
+        historyOrder = nil
         checkins.removeAll()
         confirmedCheckins.removeAll()
         queuedStarts.removeAll()
@@ -424,6 +427,7 @@ actor EmbyStore {
         guard !erased else { throw CancellationError() }
         // Invalidate in-flight fetches. Keep the active view usable until the next refresh.
         generation += 1
+        historyOrder = nil
         lastIndex = nil
         reconciled = nil
         try removeIndexFiles()
@@ -651,6 +655,7 @@ actor EmbyStore {
     }
 
     private func merge(_ rows: [IndexedMovie]) {
+        historyOrder = nil
         var changed = Set<Int>()
         let priority = Dictionary(uniqueKeysWithValues: selectedLibraries().enumerated().map { ($1.id, $0) })
         for row in rows {
@@ -686,6 +691,7 @@ actor EmbyStore {
 
     func rebuild(_ rows: [IndexedMovie]) {
         ranking = nil
+        historyOrder = nil
         itemGroups.removeAll()
         searchText.removeAll(keepingCapacity: true)
         groups = Dictionary(grouping: rows) { beachID($0.key) }
@@ -701,10 +707,33 @@ actor EmbyStore {
     }
 
     private func sortCards() {
-        ordered = groups.keys.sorted {
-            let a = groups[$0]?.first?.movie.created ?? "", b = groups[$1]?.first?.movie.created ?? ""
-            return a == b ? $0 > $1 : a > b
+        ordered = groups.keys.sorted(by: catalogPrecedes)
+    }
+
+    private func catalogPrecedes(_ left: Int, _ right: Int) -> Bool {
+        let a = groups[left]?.first?.movie.created ?? "", b = groups[right]?.first?.movie.created ?? ""
+        return a == b ? left > right : a > b
+    }
+
+    // Match the stable sort of the catalog even when timestamps are tied or absent.
+    private func moveInHistory(_ id: Int, order: String?) {
+        guard historyOrder != nil else { return }
+        let previous = cards[id].flatMap { hasHistory($0) ? (historyDates[id]?.order ?? "") : nil }
+        guard previous != order else { return }
+        if let old = historyOrder?.firstIndex(of: id) { historyOrder?.remove(at: old) }
+        guard let order, let ids = historyOrder else { return }
+        var low = 0, high = ids.count
+        while low < high {
+            let middle = (low + high) / 2
+            let other = ids[middle]
+            let key = historyDates[other]?.order ?? ""
+            if key > order || (key == order && catalogPrecedes(other, id)) {
+                low = middle + 1
+            } else {
+                high = middle
+            }
         }
+        historyOrder?.insert(id, at: low)
     }
 
     func row(for source: BeachSource) -> IndexedMovie? {
@@ -767,7 +796,12 @@ actor EmbyStore {
             if user.hasHistory {
                 let time = user.lastPlayed ?? ""
                 let order = playbackOrder(time)
-                if latest == nil || order > (latest?.0.order ?? "") { latest = ((time, order), state) }
+                // Equal instants can have different offsets or fractional precision.
+                // In a tie the card should show the remembered version's own progress.
+                let previous = latest?.0.order
+                if previous == nil || order > (previous ?? "") || (order == previous && mid == source.itemID) {
+                    latest = ((time, order), state)
+                }
             }
         }
         film.sourceStates = states
@@ -778,6 +812,7 @@ actor EmbyStore {
             film.state.duration = latest.1.duration
             film.state.leaveRatio = latest.1.leaveRatio
         }
+        moveInHistory(id, order: hasHistory(film) ? (latest?.0.order ?? "") : nil)
         cards[id] = film
         // The resume position and sort date must reflect the same pending edits.
         historyDates[id] = latest?.0
