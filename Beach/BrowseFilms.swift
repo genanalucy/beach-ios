@@ -36,9 +36,11 @@ struct BrowseFilms: View {
     @State private var dock = DiscoverDockMotion()
     @State private var facets: DiscoverFacets?
     @State private var facetFailure: String?
+    @State private var facetRequest: UUID?
     @State private var items: [Film] = []
     @State private var loadedKey: String?
     @State private var request: UUID?
+    @State private var refreshRequest: UUID?
     @State private var offset = 0
     @State private var more = false
     @State private var failure: String?
@@ -154,10 +156,13 @@ struct BrowseFilms: View {
             .presentationDragIndicator(.visible)
         }
         .task(id: key) {
+            guard !Task.isCancelled else { return }
+            refreshRequest = nil
             if smart == nil && loadedKey == key && filters.scope == "all" && playlist == nil && !items.isEmpty { return }
             loadedKey = nil
             request = nil
             failure = nil
+            offset = 0
             more = false
             guard !idle else { items = []; return }
             if searchMode {
@@ -168,13 +173,20 @@ struct BrowseFilms: View {
         .task { if facet != nil { await refreshFollow() } }
         .task(id: catalogRevision) {
             guard let store = session.client.emby else { return }
-            libraries = await store.selectedLibraries()
+            let revision = catalogRevision
+            let selected = await store.selectedLibraries()
+            guard !Task.isCancelled, revision == catalogRevision else { return }
+            libraries = selected
             if smart == nil, !filters.library.key.isEmpty, !libraries.contains(where: { $0.id == filters.library.key }) {
                 filters.library = .any
             }
         }
         .task(id: facetKey) {
-            guard (!idle || dock.expanded), (playlist?.id ?? 0) >= 0 else { facets = nil; return }
+            guard !Task.isCancelled else { return }
+            facetRequest = nil
+            facets = nil
+            facetFailure = nil
+            guard (!idle || dock.expanded), (playlist?.id ?? 0) >= 0 else { return }
             if searchMode {
                 do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
             }
@@ -248,6 +260,7 @@ struct BrowseFilms: View {
                     if !items.isEmpty {
                         FilmGrid(films: items, showReleaseDate: filters.sort == "release")
                             .allowsHitTesting(loadedKey == key)
+                            .accessibilityHidden(loadedKey != key)
                             .overlay(alignment: .top) {
                                 if loadedKey != key { ProgressView().padding(8).background(.regularMaterial, in: Circle()) }
                             }
@@ -259,7 +272,7 @@ struct BrowseFilms: View {
                             .frame(maxWidth: .infinity).padding(.vertical)
                             .task(id: offset) { await load(reset: false) }
                     } else if items.isEmpty {
-                        if request == nil {
+                        if request == nil && loadedKey == key {
                             ContentUnavailableView("没有匹配的影片", systemImage: "film")
                         } else { LoadingGrid() }
                     }
@@ -267,12 +280,20 @@ struct BrowseFilms: View {
             }.padding(.vertical)
         }
         .refreshable {
+            guard !Task.isCancelled else { return }
+            let token = UUID()
+            let previous = key
+            let previousFacets = facetRequest
+            refreshRequest = token
+            defer { if refreshRequest == token { refreshRequest = nil } }
             await session.synchronize()
-            if !idle {
-                await load(reset: true)
-                if (playlist?.id ?? 0) >= 0 { await loadFacets() }
+            // A newer query or retry can finish while sync or the first page is suspended.
+            if !Task.isCancelled, refreshRequest == token, previous == key, !idle {
+                await load(reset: true, refresh: token)
+                if refreshRequest == token, previous == key, previousFacets == facetRequest,
+                   (playlist?.id ?? 0) >= 0 { await loadFacets() }
             }
-            if facet != nil { await refreshFollow() }
+            if !Task.isCancelled, facet != nil { await refreshFollow() }
         }
     }
 
@@ -298,20 +319,24 @@ struct BrowseFilms: View {
     }
 
     private func loadFacets() async {
-        let params = facetArguments
+        guard !Task.isCancelled else { return }
+        let token = UUID()
+        let requestedKey = facetKey
+        facetRequest = token
         facetFailure = nil
         do {
-            let value: DiscoverFacets = try await session.client.discover("-facets", params: params)
-            guard !Task.isCancelled, params == facetArguments else { return }
+            let value: DiscoverFacets = try await session.client.discover("-facets", params: facetArguments)
+            guard !Task.isCancelled, facetRequest == token, requestedKey == facetKey else { return }
             facets = value
         } catch {
-            guard !Task.isCancelled, params == facetArguments else { return }
+            guard !Task.isCancelled, facetRequest == token, requestedKey == facetKey else { return }
             facetFailure = readableError(error)
         }
     }
 
-    private func load(reset: Bool) async {
-        guard reset || (more && request == nil) else { return }
+    private func load(reset: Bool, refresh: UUID? = nil) async {
+        guard !Task.isCancelled, reset || (more && request == nil && loadedKey == key) else { return }
+        if reset { refreshRequest = refresh }
         let token = UUID()
         let requestedKey = key
         let start = reset ? 0 : offset
@@ -325,6 +350,7 @@ struct BrowseFilms: View {
             var arguments = self.arguments
             arguments["offset"] = String(start)
             let page: LibraryPage = try await session.client.discover("-films", params: arguments)
+            guard token == request, requestedKey == key, !Task.isCancelled else { return }
             let rows = await session.queue.overlay(page.items)
             guard token == request, requestedKey == key, !Task.isCancelled else { return }
             var list = reset ? [] : items
@@ -336,12 +362,19 @@ struct BrowseFilms: View {
             items = list
         } catch {
             guard token == request, requestedKey == key, !Task.isCancelled else { return }
-            if reset { items = [] }
-            if let playlist, reset {
-                let ids = Set(playlist.assetIDs)
-                let cached = await session.cache.recent()
-                items = await session.queue.overlay(cached.filter { ids.contains($0.id) })
-                loadedKey = requestedKey
+            if reset {
+                var fallback: [Film] = []
+                if let playlist {
+                    let ids = Set(playlist.assetIDs)
+                    let cached = await session.cache.recent()
+                    guard token == request, requestedKey == key, !Task.isCancelled else { return }
+                    fallback = await session.queue.overlay(cached.filter { ids.contains($0.id) })
+                    guard token == request, requestedKey == key, !Task.isCancelled else { return }
+                }
+                items = fallback
+                loadedKey = playlist == nil ? nil : requestedKey
+                offset = 0
+                more = false
             }
             failure = readableError(error)
         }
@@ -358,7 +391,9 @@ struct FacetList: View {
     @State private var offset = 0
     @State private var more = false
     @State private var failure: String?
-    @State private var loading = false
+    @State private var request: UUID?
+    @State private var loadedTerm: String?
+    private var loading: Bool { request != nil }
 
     var body: some View {
         List {
@@ -374,13 +409,22 @@ struct FacetList: View {
             } else if more {
                 Button("加载更多") { Task { await load(reset: false) } }
                     .disabled(loading)
-            } else if loading { ProgressView() }
+            } else if loading || loadedTerm != query { ProgressView() }
             else if names.isEmpty { Text("没有匹配结果").foregroundStyle(.secondary) }
         }
         .beachBackground(grouped: true)
         .navigationTitle(kind.title)
         .searchable(text: $query, prompt: "搜索\(kind.title)")
         .task(id: query) {
+            guard !Task.isCancelled else { return }
+            request = nil
+            if loadedTerm != query {
+                names = []
+                offset = 0
+                more = false
+                failure = nil
+                loadedTerm = nil
+            }
             if !query.isEmpty {
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             }
@@ -398,14 +442,16 @@ struct FacetList: View {
     }
 
     private func load(reset: Bool) async {
+        guard !Task.isCancelled, reset || (more && !loading && loadedTerm == query) else { return }
+        let token = UUID()
         let start = reset ? 0 : offset
         let term = query
+        request = token
         failure = nil
-        loading = true
-        defer { if term == query { loading = false } }
+        defer { if request == token { request = nil } }
         do {
             let page = try await session.client.facets(search: term, offset: start)
-            guard !Task.isCancelled, term == query else { return }
+            guard !Task.isCancelled, request == token, term == query else { return }
             let values: [String]
             switch kind {
             case .actor: values = page.actors
@@ -416,8 +462,18 @@ struct FacetList: View {
             if reset { names = [] }
             var seen = Set(names)
             names += values.filter { seen.insert($0).inserted }
+            loadedTerm = term
             offset = start + 100
             more = page.hasMore && values.count == 100
-        } catch { if !Task.isCancelled { failure = readableError(error) } }
+        } catch {
+            guard !Task.isCancelled, request == token, term == query else { return }
+            if reset {
+                names = []
+                loadedTerm = nil
+                offset = 0
+                more = false
+            }
+            failure = readableError(error)
+        }
     }
 }
