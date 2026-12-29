@@ -303,6 +303,7 @@ actor EmbyStore {
     var starting: [String: (playback: EmbyPlaybackReport, task: Task<Bool, Error>)] = [:]
     var progressReport: (playback: EmbyPlaybackReport, task: Task<Bool, Error>)?
     var stopping: [UUID: (item: String, task: Task<Void, Error>)] = [:]
+    var cancelMediaRequests: [UUID: @Sendable () -> Void] = [:]
     var searchText: [Int: String] = [:]
     var ranking: (seed: Int, hidden: Bool, related: Int?, follows: [BeachFollow], rows: [(Int,String)])?
     private var reconciled: Date?
@@ -357,6 +358,8 @@ actor EmbyStore {
         for start in starting.values { start.task.cancel() }
         progressReport?.task.cancel()
         for stop in stopping.values { stop.task.cancel() }
+        for cancel in cancelMediaRequests.values { cancel() }
+        cancelMediaRequests.removeAll()
     }
 
     func purge() async {

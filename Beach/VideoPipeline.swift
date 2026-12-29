@@ -32,8 +32,10 @@ actor VideoPipeline {
     }
 
     private let namespace: String
+    private let makeHTTP: @Sendable (URL) -> VideoHTTP
     private let network = NWPathMonitor()
     private var prepared: Preparation?
+    private var opening: [UUID: (preview: Bool, task: Task<VideoPlayback?, Never>)] = [:]
     private var expiry: Task<Void, Never>?
     private var generation = UUID()
     private var invalidated = false
@@ -50,8 +52,9 @@ actor VideoPipeline {
         }
     }
 
-    init(namespace: String) {
+    init(namespace: String, makeHTTP: @escaping @Sendable (URL) -> VideoHTTP = { VideoHTTP(url: $0) }) {
         self.namespace = namespace
+        self.makeHTTP = makeHTTP
         network.pathUpdateHandler = { _ in }
         network.start(queue: DispatchQueue(label: "app.beach.video.network"))
     }
@@ -74,8 +77,8 @@ actor VideoPipeline {
 
     private func prepare(url: URL, source: String, film: Film, wifiOnly: Bool,
                          disk: VideoDisk? = .shared) -> Preparation {
-        let task = Task { [namespace] in
-            let http = VideoHTTP(url: url)
+        let task = Task { [namespace, makeHTTP] in
+            let http = makeHTTP(url)
             let probe = try await http.get(offset: 0, length: 16 * 1024, wifiOnly: wifiOnly, probe: true)
             try Task.checkCancellation()
             return try VideoFeed(http: http, probe: probe, namespace: namespace, source: source,
@@ -124,8 +127,8 @@ actor VideoPipeline {
         if let feed = try? await item.task.value { await feed.stop() }
     }
 
-    func open(url: URL, film: Film, direct: Bool) async -> VideoPlayback? {
-        guard !invalidated, !Task.isCancelled else { return nil }
+    func open(url: URL, film: Film, direct: Bool) async throws -> VideoPlayback? {
+        guard !invalidated, !Task.isCancelled else { throw CancellationError() }
         warming = UUID()
         let token = generation
         // Keep Emby range reads independent of disk caching and never prefetch them.
@@ -133,6 +136,7 @@ actor VideoPipeline {
         guard relay || (prefs.enabled && (!metered || prefs.cellularBytes > 0)),
               !["m3u8", "mpd"].contains(url.pathExtension.lowercased()) else {
             await discard()
+            guard token == generation, !Task.isCancelled else { throw CancellationError() }
             return nil
         }
         let source = identity(film, direct: direct)
@@ -144,21 +148,11 @@ actor VideoPipeline {
             expiry = nil
         } else {
             await discard()
-            guard token == generation, !Task.isCancelled else { return nil }
+            guard token == generation, !Task.isCancelled else { throw CancellationError() }
             item = prepare(url: url, source: source, film: film, wifiOnly: false,
                            disk: relay ? nil : .shared)
         }
-        return await withTaskCancellationHandler {
-            guard let feed = try? await item.task.value else { return nil }
-            guard token == generation, !Task.isCancelled, let stream = try? await VideoPlayback(feed: feed),
-                  token == generation, !Task.isCancelled else {
-                await feed.stop()
-                return nil
-            }
-            playing.removeAll { $0.value == nil }
-            playing.append(WeakPlayback(stream, identity: source))
-            return stream
-        } onCancel: { item.task.cancel() }
+        return try await start(item, token: token, preview: false, wifiOnly: false)
     }
 
     // Borrow only the loopback URL. The player retains ownership of the stream.
@@ -187,25 +181,38 @@ actor VideoPipeline {
         } else {
             item = prepare(url: url, source: source, film: film, wifiOnly: wifiOnly)
         }
-        return try await withTaskCancellationHandler {
-            let feed = try? await item.task.value
-            guard !Task.isCancelled, token == previewGeneration else {
-                await feed?.stop()
-                throw CancellationError()
-            }
-            guard let feed else { return nil }
-            guard let stream = try? await VideoPlayback(feed: feed, wifiOnly: wifiOnly) else {
-                await feed.stop()
-                return nil
-            }
-            guard !Task.isCancelled, token == previewGeneration else {
-                stream.stop()
-                throw CancellationError()
-            }
+        return try await start(item, token: token, preview: true, wifiOnly: wifiOnly)
+    }
+
+    // Once claimed, a warm probe belongs to the opening player until the loopback is ready.
+    private func start(_ item: Preparation, token: UUID, preview: Bool, wifiOnly: Bool) async throws -> VideoPlayback? {
+        let task = Task<VideoPlayback?, Never> {
+            await withTaskCancellationHandler {
+                guard let feed = try? await item.task.value else { return nil }
+                guard !Task.isCancelled, let stream = try? await VideoPlayback(feed: feed, wifiOnly: wifiOnly) else {
+                    await feed.stop()
+                    return nil
+                }
+                return stream
+            } onCancel: { item.task.cancel() }
+        }
+        opening[item.id] = (preview, task)
+        defer { opening[item.id] = nil }
+        let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        // Only ordinary probe failures may fall back to the original URL.
+        guard !Task.isCancelled, token == (preview ? previewGeneration : generation) else {
+            result?.stop()
+            throw CancellationError()
+        }
+        guard let stream = result else { return nil }
+        if preview {
             previews.removeAll { $0.value == nil }
             previews.append(WeakPlayback(stream))
-            return stream
-        } onCancel: { item.task.cancel() }
+        } else {
+            playing.removeAll { $0.value == nil }
+            playing.append(WeakPlayback(stream, identity: item.source))
+        }
+        return stream
     }
 
     func didDisplay(filmID: Int, stream: VideoPlayback?) async throws {
@@ -245,6 +252,7 @@ actor VideoPipeline {
     func cancel(includePreviews: Bool = true) async {
         warming = UUID()
         generation = UUID()
+        for entry in opening.values where includePreviews || !entry.preview { entry.task.cancel() }
         var streams = playing.compactMap(\.value)
         playing.removeAll()
         if includePreviews {

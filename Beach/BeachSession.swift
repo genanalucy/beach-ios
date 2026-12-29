@@ -82,7 +82,7 @@ final class BeachSession {
     private var selectionGroups: [String:Int] = [:]
     private var requestingLists = false
     private var syncAgain = false
-    private var erased = false
+    private(set) var erased = false
 
     init(client: Peach, namespace: String, home: BeachHome? = nil) {
         self.client = client

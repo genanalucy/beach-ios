@@ -20,7 +20,7 @@ actor VideoFeed {
         }
 
         let initial: Task<Data, Error>
-        var readers = 0
+        var readers = Set<UUID>()
         var retries: [Bool: Retry] = [:]
 
         init(_ initial: Task<Data, Error>) { self.initial = initial }
@@ -104,38 +104,47 @@ actor VideoFeed {
             try await self.load(offset, wifiOnly: wifiOnly, speculative: speculative)
         })
         pending[offset] = block
-        block.readers += 1
+        let reader = UUID()
+        block.readers.insert(reader)
         // Register before suspending so even a fast retry is shared by all
         // waiters for this failed request, independently per network policy.
-        let reader = existing != nil && !speculative ? UUID() : nil
-        if let reader { block.retries[wifiOnly, default: .init()].readers.insert(reader) }
-        defer {
-            if let reader { leaveRetry(reader, offset: offset, wifiOnly: wifiOnly) }
-            block.readers -= 1
-            if block.readers == 0 { pending[offset] = nil }
-        }
-        do { return try await block.initial.value }
-        catch {
-            guard let reader, !closed, !Task.isCancelled else { throw error }
-            let retry = block.retries[wifiOnly]?.task ?? Task(priority: .userInitiated) {
-                try await self.load(offset, wifiOnly: wifiOnly)
-            }
-            block.retries[wifiOnly]?.task = retry
-            return try await withTaskCancellationHandler {
-                let bytes = try await retry.value
+        let canRetry = existing != nil && !speculative
+        if canRetry { block.retries[wifiOnly, default: .init()].readers.insert(reader) }
+        defer { leave(reader, offset: offset, wifiOnly: wifiOnly) }
+        return try await withTaskCancellationHandler {
+            let bytes: Data
+            do { bytes = try await block.initial.value }
+            catch {
                 try Task.checkCancellation()
-                return bytes
-            } onCancel: {
-                Task { await self.leaveRetry(reader, offset: offset, wifiOnly: wifiOnly) }
+                guard canRetry, !closed else { throw error }
+                let retry = block.retries[wifiOnly]?.task ?? Task(priority: .userInitiated) {
+                    try await self.load(offset, wifiOnly: wifiOnly)
+                }
+                block.retries[wifiOnly]?.task = retry
+                bytes = try await retry.value
             }
+            try Task.checkCancellation()
+            guard !closed else { throw CancellationError() }
+            return bytes
+        } onCancel: {
+            Task { await self.leave(reader, offset: offset, wifiOnly: wifiOnly) }
         }
     }
 
-    private func leaveRetry(_ reader: UUID, offset: Int64, wifiOnly: Bool) {
-        guard let block = pending[offset],
-              block.retries[wifiOnly]?.readers.remove(reader) != nil,
-              block.retries[wifiOnly]?.readers.isEmpty == true else { return }
-        block.retries.removeValue(forKey: wifiOnly)?.task?.cancel()
+    #if BEACH_SESSION_TESTS
+    func readerCount(at offset: Int64) -> Int { pending[offset]?.readers.count ?? 0 }
+    #endif
+
+    private func leave(_ reader: UUID, offset: Int64, wifiOnly: Bool) {
+        guard let block = pending[offset], block.readers.remove(reader) != nil else { return }
+        if block.retries[wifiOnly]?.readers.remove(reader) != nil,
+           block.retries[wifiOnly]?.readers.isEmpty == true {
+            block.retries.removeValue(forKey: wifiOnly)?.task?.cancel()
+        }
+        if block.readers.isEmpty {
+            pending[offset] = nil
+            block.initial.cancel()
+        }
     }
 
     private func load(_ offset: Int64, wifiOnly: Bool, speculative: Bool = false) async throws -> Data {

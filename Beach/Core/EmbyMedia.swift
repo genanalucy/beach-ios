@@ -28,6 +28,28 @@ extension EmbyStore {
         guard !erased, !Task.isCancelled else { throw CancellationError() }
     }
 
+    // URLSession is shared across logins. Cancel just this lookup when its
+    // caller leaves, or all lookups belonging to a retired login.
+    private func mediaRequest<Value: Sendable>(
+        _ fetch: @escaping @Sendable (EmbyClient) async throws -> Value
+    ) async throws -> Value {
+        try checkMediaAccess()
+        let id = UUID()
+        let request = Task {
+            try checkMediaAccess()
+            return try await fetch(api)
+        }
+        cancelMediaRequests[id] = { request.cancel() }
+        defer { cancelMediaRequests[id] = nil }
+        let result = await withTaskCancellationHandler {
+            await request.result
+        } onCancel: {
+            request.cancel()
+        }
+        try checkMediaAccess()
+        return try result.get()
+    }
+
     func previewURL(for source: BeachSource, direct: Bool) async throws -> URL {
         try checkMediaAccess()
         guard row(for: source)?.versions.contains(where: { $0.id == source.id }) == true else {
@@ -41,18 +63,21 @@ extension EmbyStore {
         try checkMediaAccess()
         guard row(for: source) != nil else { throw BeachError("片源不在当前选库范围内") }
         if relay {
-            let url = try await api.relayURL(id: source.itemID, sourceID: source.mediaID)
-            try checkMediaAccess()
-            return url
+            return try await mediaRequest { try await $0.relayURL(id: source.itemID, sourceID: source.mediaID) }
         }
-        let info = try await api.playbackInfo(id: source.itemID, sourceID: source.mediaID,
-                                              forPlayback: forPlayback, retainRemoteURL: true)
-        // A retired login must not follow a redirect from a late PlaybackInfo response.
-        try checkMediaAccess()
-        guard let url = try await api.directURL(info: info, sourceID: source.mediaID) else {
+        let info = try await mediaRequest {
+            try await $0.playbackInfo(id: source.itemID, sourceID: source.mediaID,
+                                      forPlayback: forPlayback, retainRemoteURL: true)
+        }
+        return try await directURL(for: source, info: info)
+    }
+
+    // A retired login must not follow a redirect from a late PlaybackInfo response.
+    private func directURL(for source: BeachSource, info: EmbyPlayback) async throws -> URL {
+        let url = try await mediaRequest { try await $0.directURL(info: info, sourceID: source.mediaID) }
+        guard let url else {
             throw BeachError("Emby 未提供可用的直链，请使用自动播放。")
         }
-        try checkMediaAccess()
         return url
     }
 
@@ -62,14 +87,13 @@ extension EmbyStore {
             throw BeachError("片源不在当前选库范围内")
         }
         if route != .direct {
-            let stream = try await api.serverStream(id: source.itemID, sourceID: source.mediaID, route: route) {
-                try self.checkMediaAccess()
+            return try await mediaRequest { api in
+                try await api.serverStream(id: source.itemID, sourceID: source.mediaID, route: route) {
+                    try await self.checkMediaAccess()
+                }
             }
-            try checkMediaAccess()
-            return stream
         }
-        let info = try await api.playbackInfo(id: source.itemID, sourceID: source.mediaID)
-        try checkMediaAccess()
+        let info = try await mediaRequest { try await $0.playbackInfo(id: source.itemID, sourceID: source.mediaID) }
         guard let selected = info.sources.first(where: { $0.id == source.mediaID }), !selected.requiresHeaders
         else { throw BeachError("该片源需要通过 Emby 播放。") }
         let url: URL
@@ -77,9 +101,7 @@ extension EmbyStore {
             url = warmed
         } else {
             do {
-                guard let resolved = try await api.directURL(info: info, sourceID: source.mediaID) else {
-                    throw BeachError("Emby 未提供可用的直链，请使用自动播放。")
-                }
+                let resolved = try await directURL(for: source, info: info)
                 // A redirect may have completed alongside the preload.
                 url = try await links?.readyForPlayback(filmID, sourceID: source.id, replacingPending: true) ?? resolved
             } catch {
@@ -148,8 +170,7 @@ extension EmbyStore {
             item = primary.itemID
         }
         let epoch = generation
-        let info = try await api.playbackInfo(id: item, forPlayback: false)
-        try Task.checkCancellation()
+        let info = try await mediaRequest { try await $0.playbackInfo(id: item, forPlayback: false) }
         guard epoch == generation, let index = groups[id]?.firstIndex(where: { $0.movie.id == item }) else {
             throw CancellationError()
         }

@@ -435,7 +435,7 @@ struct PlayerView: View {
     private func recover(_ request: SourceTransfer) {
         guard transfer === request else { return }
         abortTransfer()
-        if request.wasPlaying && !terminal { playback.player.play() }
+        if request.wasPlaying && !terminal && !session.erased { playback.player.play() }
         reveal()
     }
 
@@ -452,7 +452,7 @@ struct PlayerView: View {
         do {
             let link = try await request.prepare(session: session, film: film, cacheMS: cacheMS)
             try Task.checkCancellation()
-            guard transfer === request, phase == .active, !terminal else { recover(request); return }
+            guard transfer === request, phase == .active, !terminal, !session.erased else { recover(request); return }
             onStop(playback.position)
             subtitles.changedSource()
             playback.subtitleIndex = subtitles.vlcIndex
@@ -468,7 +468,7 @@ struct PlayerView: View {
         } catch {
             guard transfer === request else { return }
             recover(request)
-            if !Task.isCancelled {
+            if !Task.isCancelled, !(error is CancellationError), !session.erased {
                 let detail = (error as? BeachError)?.message
                 sourceError = SwitchError(request: request, restart: (error as? SourceProbeError) == .cannotSeek,
                                           detail: detail.map { $0 + " 已保留原片源。" })
@@ -542,9 +542,13 @@ struct PlayerView: View {
     }
 
     private func startVideo() async {
-        let candidate = allowSegments && embyRoute?.hls != true
-            ? await session.videos.open(url: url, film: film, direct: isDirect) : nil
-        guard !Task.isCancelled else { candidate?.stop(); return }
+        guard !session.erased else { return }
+        let candidate: VideoPlayback?
+        do {
+            candidate = allowSegments && embyRoute?.hls != true
+                ? try await session.videos.open(url: url, film: film, direct: isDirect) : nil
+        } catch { return }
+        guard !Task.isCancelled, !session.erased else { candidate?.stop(); return }
         stream = candidate
         let mediaURL = candidate?.url ?? url
         playback.speed = Float(rate)
