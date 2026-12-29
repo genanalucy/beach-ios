@@ -106,6 +106,14 @@ actor VideoFeed {
         http.cancel()
     }
 
+    func invalidateMismatchedPrefix() async {
+        // A stopped login may already have been replaced under the same key.
+        guard !closed, !Task.isCancelled else { return }
+        // An index fetched before the header may belong to the replacement.
+        stop()
+        try? await disk?.remove(namespace: namespace, key: key)
+    }
+
     func read(_ offset: Int64, speculative: Bool = false, wifiOnly: Bool = false) async throws -> Data {
         try Task.checkCancellation()
         guard !closed, offset >= 0, offset < total, offset % VideoDisk.chunkSize == 0 else {
@@ -184,8 +192,14 @@ actor VideoFeed {
         if let data = await disk?.read(namespace: namespace, key: key, offset: offset, version: version),
            Int64(data.count) == size { return data }
         try Task.checkCancellation()
-        let reply = try await http.get(offset: offset, length: VideoDisk.chunkSize, wifiOnly: wifiOnly,
+        let reply: VideoReply
+        do {
+            reply = try await http.get(offset: offset, length: VideoDisk.chunkSize, wifiOnly: wifiOnly,
                                        version: version)
+        } catch is VideoFileVersion.PrefixMismatch {
+            await invalidateMismatchedPrefix()
+            throw URLError(.badServerResponse)
+        }
         try Task.checkCancellation()
         guard !closed, reply.total == total, reply.validator == version.validator,
               Int64(reply.data.count) == size else {

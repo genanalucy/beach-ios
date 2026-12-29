@@ -17,6 +17,8 @@ struct VideoReply: Sendable {
 }
 
 struct VideoFileVersion: Sendable {
+    struct PrefixMismatch: Error {}
+
     let total: Int64
     let validator: String
     let prefix: Data
@@ -209,22 +211,22 @@ private final class VideoReceiver: NSObject, URLSessionDataDelegate, @unchecked 
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         let id = dataTask.taskIdentifier
-        let failure: URLError.Code? = lock.withLock {
+        let failure: Error? = lock.withLock {
             guard let job = pending[id], job.expected > 0, data.count <= job.expected - job.data.count else {
-                return .dataLengthExceedsMaximum
+                return URLError(.dataLengthExceedsMaximum)
             }
             received += Int64(data.count)
             if let version = job.version, !version.matches(data, at: job.offset + Int64(job.data.count)) {
-                return .badServerResponse
+                return VideoFileVersion.PrefixMismatch()
             }
             let previousCount = job.data.count
             job.data.append(data)
             if job.offset == 0, previousCount < 7, job.data.starts(with: "#EXTM3U".utf8) {
-                return .badServerResponse
+                return URLError(.badServerResponse)
             }
             return nil
         }
-        if let failure { fail(id, URLError(failure)) }
+        if let failure { fail(id, failure) }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
