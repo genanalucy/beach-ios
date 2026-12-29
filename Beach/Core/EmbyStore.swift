@@ -61,16 +61,16 @@ struct EmbyLocal: Codable {
     var base = EmbyPersonal()
     var version = 0
 
-    // Older queues can contain a failed stop followed by a manual history edit.
-    // Only progress preceding that edit is obsolete. Later viewing remains valid.
-    mutating func discardSupersededProgress() {
+    // A history edit supersedes earlier stops and seen toggles for its item.
+    // Later viewing and independent favorites remain valid.
+    mutating func discardSupersededPlaybackEdits() {
         var history = [String: Int]()
         var obsolete = Set<UUID>()
         for index in pending.indices.reversed() {
             let edit = pending[index]
             if edit.field == "history" {
                 history[edit.item] = index
-            } else if edit.field == "progress", let target = history[edit.item] {
+            } else if edit.field == "progress" || edit.field == "played", let target = history[edit.item] {
                 pending[target].before = edit.before
                 obsolete.insert(edit.nonce)
             }
@@ -126,6 +126,7 @@ actor EmbyStore {
     var details: [String: EmbyMovie] = [:]
     var extras: [Int: (FilmExtras, String?)] = [:]
     var checkins: [String: EmbyPlaybackReport] = [:]
+    var finishedCheckins: [String: Set<String>] = [:]
     var unconfirmedCheckins = Set<String>()
     var conflictedCheckins = Set<String>()
     var reconciledFilmIDs = Set<Int>()
@@ -152,7 +153,7 @@ actor EmbyStore {
         let file = root.appendingPathComponent("account.json")
         if let bytes = try? Data(contentsOf: file), let value = try? JSONDecoder().decode(EmbyLocal.self, from: bytes) {
             local = value
-            local.discardSupersededProgress()
+            local.discardSupersededPlaybackEdits()
         } else { local = EmbyLocal() }
     }
 
@@ -173,6 +174,7 @@ actor EmbyStore {
         generation += 1
         erased = true
         checkins.removeAll()
+        finishedCheckins.removeAll()
         unconfirmedCheckins.removeAll()
         conflictedCheckins.removeAll()
         progressReport?.task.cancel()

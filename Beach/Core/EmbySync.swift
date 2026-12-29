@@ -19,7 +19,11 @@ extension EmbyStore {
     func begin(_ source: BeachSource, position: Double, paused: Bool,
                playbackReport: EmbyPlaybackReport? = nil) async {
         let playback = playbackReport ?? .local()
-        guard !erased, checkins[source.id] != playback else { return }
+        guard !erased, checkins[source.id] != playback,
+              finishedCheckins[source.id]?.contains(playback.sessionID) != true else { return }
+        if let previous = checkins[source.id] {
+            finishedCheckins[source.id, default: []].insert(previous.sessionID)
+        }
         checkins[source.id] = playback
         conflictedCheckins.remove(source.id)
         unconfirmedCheckins.insert(source.id)
@@ -39,6 +43,7 @@ extension EmbyStore {
         guard !erased, let playback = checkins[source.id], playbackReport == nil || playbackReport == playback,
               position.isFinite, position >= 0, position < 1e11 else { return false }
         checkins[source.id] = nil
+        finishedCheckins[source.id, default: []].insert(playback.sessionID)
         let unconfirmed = unconfirmedCheckins.remove(source.id) != nil
         guard conflictedCheckins.remove(source.id) == nil else { return false }
         let previous = progressReport?.playback == playback ? progressReport?.task : nil
@@ -62,7 +67,9 @@ extension EmbyStore {
             try? saveLocal()
             if let id = itemGroups[source.itemID] { project(id) }
         }
-        if unconfirmed || history != nil {
+        if unconfirmed || history != nil || local.pending.contains(where: {
+            $0.item == source.itemID && $0.field == "played"
+        }) {
             return local.pending.contains { $0.nonce == nonce }
         }
         let sample = local.pending.first { $0.nonce == nonce }
@@ -70,7 +77,7 @@ extension EmbyStore {
             defer { stopping[nonce] = nil }
             try await previous?.value
             guard !erased else { throw CancellationError() }
-            if local.pending.contains(where: { $0.item == source.itemID && $0.field == "history" }) {
+            if local.pending.contains(where: { $0.item == source.itemID && $0.isManualPlaybackEdit }) {
                 return
             }
             try await api.report(id:source.itemID,sourceID:source.mediaID,playback:playback,
@@ -109,6 +116,11 @@ extension EmbyStore {
             pref.disliked = value == "dislike"
             if value == "seen" || undoSeen { next.played = value == "seen"; field = "played" }
         case .progress(let position,let duration,_,let watched,_):
+            // The first sample precedes begin(). Only reject reports that have
+            // already finished, leaving queued stop retries and manual edits alone.
+            if let playbackReport, finishedCheckins[source.id]?.contains(playbackReport.sessionID) == true {
+                return cards[id] ?? film
+            }
             guard position.isFinite, duration.isFinite, position >= 0, duration > 0 else { throw BeachError("进度无效") }
             pref.watched += max(0,watched ?? 0)
             next.position = min(position,duration)
@@ -134,13 +146,17 @@ extension EmbyStore {
         }
         if let field {
             let matches: (SourceEdit) -> Bool = {
-                $0.item == source.itemID && ($0.field == field || (field == "history" && $0.field == "progress"))
+                $0.item == source.itemID && ($0.field == field ||
+                    (field == "history" && ($0.field == "progress" || $0.field == "played")))
             }
             let previous = local.pending.first(where: matches)
             let playback: EmbyPlaybackReport?
             switch field {
             case "progress": playback = playbackReport ?? checkins[source.id]
-            case "history": playback = local.pending.last(where: matches)?.playback ?? checkins[source.id]
+            case "history":
+                playback = local.pending.last(where: { matches($0) && $0.field != "played" })?.playback
+                    ?? checkins[source.id]
+            case "played": playback = checkins[source.id]
             default: playback = nil
             }
             local.pending.removeAll(where: matches)
@@ -183,7 +199,7 @@ extension EmbyStore {
                 }
                 continue
             }
-            if change.field == "history", let stop = stopping.values.first(where: { $0.item == change.item }) {
+            if change.isManualPlaybackEdit, let stop = stopping.values.first(where: { $0.item == change.item }) {
                 // The old stop may already have reached Emby. Wait for its acknowledgement
                 // before comparing the manual edit with the server.
                 _ = await stop.task.result
@@ -192,6 +208,11 @@ extension EmbyStore {
             let key = change.item + ":" + change.source
             let active = checkins[key]
             let playback = change.playback
+            // PlayedItems affects every media version of this item. Capture
+            // the sessions now so a delayed read cannot block their replacements.
+            let versions = change.isManualPlaybackEdit ? checkins.filter {
+                $0.key.hasPrefix(change.item + ":")
+            } : [:]
             let live = active != nil && active == playback && change.field == "progress"
             let initial = indexedUser(change.item)
             var remote = change.before
@@ -203,10 +224,9 @@ extension EmbyStore {
             let collision: Bool
             switch change.field {
             case "favorite": collision = remote.favorite != change.before.favorite
-            case "played": collision = remote.played != change.before.played
             default: collision = !samePlaybackDate(remote.lastPlayed, change.before.lastPlayed) ||
                 abs(remote.position - change.before.position) >= 2 || remote.played != change.before.played ||
-                (change.field == "history" && remote.playCountMissing != true &&
+                (change.isManualPlaybackEdit && remote.playCountMissing != true &&
                  change.before.playCountMissing != true && remote.playCount != change.before.playCount)
             }
             // Another field can change independently even when our write succeeds.
@@ -236,17 +256,28 @@ extension EmbyStore {
                 change.apply(to:&remote)
                 // A later offline session was recorded against the pre-clear state.
                 // Compare it with the result of our own write, then check Emby again.
-                if change.field == "history", let next = local.pending.firstIndex(where: {
+                if change.isManualPlaybackEdit, let next = local.pending.firstIndex(where: {
                     $0.item == change.item && $0.field == "progress"
                 }) {
                     local.pending[next].before = remote
                     let sourceKey = change.item + ":" + local.pending[next].source
-                    if let active = checkins[sourceKey], active == local.pending[next].playback {
+                    if change.field == "history", let active = checkins[sourceKey], active == local.pending[next].playback {
                         unconfirmedCheckins.insert(sourceKey)
                     }
                 }
             } else {
                 if live { conflictedCheckins.insert(key) }
+                if change.isManualPlaybackEdit {
+                    for (version, report) in versions where checkins[version] == report {
+                        conflictedCheckins.insert(version)
+                    }
+                    local.pending.removeAll { edit in
+                        guard edit.item == change.item, edit.field == "progress", let report = edit.playback else {
+                            return false
+                        }
+                        return report == playback || versions.values.contains(report)
+                    }
+                }
                 conflicts += 1
             }
             guard !erased else { throw CancellationError() }
@@ -256,7 +287,7 @@ extension EmbyStore {
                 remote = current
                 remote.favorite = favorite
             }
-            try acknowledge(change, user: remote, refresh: refresh)
+            try acknowledge(change, user: remote, refresh: refresh, accepted: !collision)
         }
         return conflicts
     }
@@ -285,8 +316,14 @@ extension EmbyStore {
         try acknowledge(change, user: user, refresh: verified.map { $0 != change.before } ?? false)
     }
 
-    private func acknowledge(_ change: SourceEdit, user: EmbyUserData, refresh: Bool) throws {
+    private func acknowledge(_ change: SourceEdit, user: EmbyUserData, refresh: Bool, accepted: Bool = true) throws {
         commit(user, item: change.item)
+        // A queued seen toggle must compare with our own successful stop or
+        // progress, without adopting another device's conflicting position.
+        if accepted, change.field == "progress" || change.field == "history",
+           let seen = local.pending.firstIndex(where: { $0.item == change.item && $0.field == "played" }) {
+            local.pending[seen].before = user
+        }
         if let index = local.pending.firstIndex(where: {
             $0.replaces(change) || ($0.item == change.item && $0.field == change.field)
         }) {
@@ -322,9 +359,12 @@ extension EmbyStore {
 }
 
 extension SourceEdit {
-    fileprivate func replaces(_ progress: SourceEdit) -> Bool {
-        field == "history" && progress.field == "progress" && item == progress.item &&
-            playback != nil && playback == progress.playback
+    fileprivate var isManualPlaybackEdit: Bool { field == "history" || field == "played" }
+
+    fileprivate func replaces(_ edit: SourceEdit) -> Bool {
+        guard field == "history", item == edit.item else { return false }
+        return edit.field == "played" ||
+            (edit.field == "progress" && playback != nil && playback == edit.playback)
     }
 
     func apply(to value: inout EmbyUserData) {
