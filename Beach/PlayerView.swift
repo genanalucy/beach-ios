@@ -853,12 +853,12 @@ struct PlayerView: View {
             guard !locked, playback.playing, !boosting else { return }
             boosting = true
             let target = Float(x < 0.5 ? gestures.leftRate : gestures.rightRate)
-            playback.player.rate = target
+            playback.setRate(target)
             notify("forward.fill", "\(target.formatted())×")
             if gestures.holdHaptic { haptic += 1 }
         } else if boosting {
             boosting = false
-            playback.player.rate = playback.speed
+            playback.setRate(playback.speed)
             feedback = nil
             controlTimer.restart()
         }
@@ -1527,7 +1527,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published private(set) var subtitles: [PlayerTrack] = []
     var subtitleIndex: Int32?
     var subtitleDelay = 0
-    @Published var speed: Float = 1 { didSet { player.rate = speed } }
+    @Published var speed: Float = 1 { didSet { setRate(speed) } }
     private var resume: Double = 0
     private var started = false
     private var lastSave = Date()
@@ -1541,6 +1541,30 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     var livePosition: Double {
         let value = player.position
         return seekStarted == nil && value > 0 ? value : position
+    }
+
+    private func sampleWatch(at seconds: Double, rate: Float? = nil) {
+        // A pending seek exposes the requested position before the decoder gets there.
+        guard playing, advanced, progress != nil, !ended, !failed, seekStarted == nil, resume == 0 else { return }
+        watch.sample(position: seconds, rate: Double(rate ?? player.rate), uptime: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func setRate(_ value: Float) {
+        sampleWatch(at: livePosition, rate: value)
+        player.rate = value
+    }
+
+    private func playbackChanged(_ active: Bool) {
+        guard playing != active else { return }
+        if active {
+            playing = true
+            sampleWatch(at: livePosition)
+        } else {
+            position = livePosition
+            sampleWatch(at: position, rate: 0)
+            playing = false
+            save()
+        }
     }
 
     @MainActor func adopt(_ request: SourceTransfer, cacheMS: Int) {
@@ -1575,7 +1599,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         ready = true
         started = true
         observeEngine()
-        player.rate = speed
+        setRate(speed)
         request.restoreAudio()
         updateSubtitles()
     }
@@ -1628,10 +1652,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 background(continueAudio: backgroundPolicy)
             }
         }
-        if playing != mpv.playing {
-            playing = mpv.playing
-            if !playing { watch.interrupt(); save() }
-        }
+        playbackChanged(mpv.playing)
     }
 
     func tickMPV() {
@@ -1673,6 +1694,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         cancelQueuedSeek()
         if !ended && !failed {
             position = livePosition
+            sampleWatch(at: position, rate: 0)
             save()
         }
         progress = nil
@@ -1722,6 +1744,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     func pause() {
         position = livePosition
+        sampleWatch(at: position, rate: 0)
         if playing { player.pause(); syncMPV() }
         save()
     }
@@ -1734,6 +1757,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         backgroundPolicy = continueAudio
         player.mpv?.background()
         if continueAudio {
+            sampleWatch(at: entryPosition)
             let track = player.vlc?.currentVideoTrackIndex ?? -1
             if track >= 0 {
                 suspendedVideoTrack = track
@@ -1770,6 +1794,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     func seek(_ seconds: Double, manual: Bool = true, precise: Bool = false) {
         guard progress != nil, !ended, !failed, seekable, seconds.isFinite, duration.isFinite, duration > 0 else { return }
+        sampleWatch(at: livePosition)
         watch.interrupt(seek: manual)
         position = min(duration, max(0, seconds))
         resetBuffer()
@@ -1825,9 +1850,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
         position = seconds
         if !advanced && playing && seconds > 0 && hasPicture { advanced = true }
-        if playing && advanced {
-            watch.sample(position: seconds, rate: Double(player.rate), uptime: ProcessInfo.processInfo.systemUptime)
-        }
+        sampleWatch(at: seconds)
         if Date().timeIntervalSince(lastSave) >= 5 { save() }
     }
 
@@ -1839,18 +1862,16 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         case .playing:
             sampleTraffic()
             ready = true
-            playing = true
             lastTime = Date()
             if !started {
                 started = true
                 player.rate = speed
             }
+            playbackChanged(true)
             updateSubtitles()
             if let backgroundPolicy { background(continueAudio: backgroundPolicy) }
         case .paused:
-            watch.interrupt()
-            playing = false
-            save()
+            playbackChanged(false)
         case .ended where ready && advanced && (duration == 0 || position >= duration - 3):
             finishPlayback(completed: true)
         case .error, .stopped, .ended:
@@ -1864,6 +1885,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     private func finishPlayback(completed: Bool) {
         cancelQueuedSeek()
+        sampleWatch(at: livePosition, rate: 0)
         if completed {
             ended = true
             playing = false

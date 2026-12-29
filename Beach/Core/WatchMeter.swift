@@ -5,20 +5,21 @@ struct WatchMeter {
     private static let minimumWatchTime: Double = 5
     private var qualified = false
     private var lastSavedPosition: Double?
-    private var previous: (time: Double, position: Double)?
+    private var previous: (time: Double, position: Double, rate: Double)?
     private(set) var seconds: Double = 0
     private var hours: [Date: Double] = [:]
     private(set) var seeks = 0
 
     mutating func sample(position: Double, rate: Double, uptime: Double, now: Date = Date()) {
-        guard position.isFinite, uptime.isFinite, rate.isFinite, rate > 0 else {
+        guard position.isFinite, uptime.isFinite, rate.isFinite, rate >= 0 else {
             interrupt()
             return
         }
-        defer { previous = (uptime, position) }
+        // A rate change closes the old interval. Zero closes it without starting another.
+        defer { previous = rate > 0 ? (uptime, position, rate) : nil }
         guard let old = previous else { return }
         let wall = uptime - old.time
-        let elapsed = (position - old.position) / rate
+        let elapsed = (position - old.position) / old.rate
         guard wall > 0, elapsed > 0, elapsed <= wall + 0.8 else { return }
         let watched = min(wall, elapsed + 0.08)
         seconds += watched
