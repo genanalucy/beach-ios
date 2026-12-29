@@ -177,6 +177,15 @@ struct WatchHistory: View {
             guard !owner.erased, request == token, original == query, !Task.isCancelled else { return }
             let rows = await owner.queue.overlayHistory(page.items, scope: scope)
             guard !owner.erased, request == token, original == query, !Task.isCancelled else { return }
+            // A stale prefix can skip a title that has since moved to the top.
+            // Keep the last good window and retry it from the beginning.
+            if owner.client.emby == nil, page.items.contains(where: { row in
+                owner.displayed(row.film).state.versions.progress > row.film.state.versions.progress
+            }) {
+                more = false
+                failure = "观看记录已更新，请重试。"
+                return
+            }
             var visited = Set(reset ? [] : items.map(\.id))
             items = (reset ? [] : items) + rows.filter { visited.insert($0.id).inserted }
             loadedFilter = requestedFilter
