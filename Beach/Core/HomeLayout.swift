@@ -1,0 +1,174 @@
+import Foundation
+
+struct HomeLayout: Codable, Equatable {
+    enum Slot: String, Codable, CaseIterable {
+        case search, shortcuts, continuing, recent, walls, recommended
+
+        var title: String {
+            switch self {
+            case .search: "搜索"
+            case .shortcuts: "快捷入口"
+            case .continuing: "横向影片"
+            case .recent: "海报预览"
+            case .walls: "演员与片商"
+            case .recommended: "影片网格"
+            }
+        }
+
+        var defaultSource: Source? {
+            switch self {
+            case .continuing: .continuing
+            case .recent: .recent
+            case .recommended: .recommended
+            default: nil
+            }
+        }
+    }
+
+    enum Source: String, CaseIterable, Codable {
+        case continuing, recent, recommended, favorite, later
+
+        var title: String {
+            switch self {
+            case .continuing: "继续观看"
+            case .recent: "最近入库"
+            case .recommended: "为你推荐"
+            case .favorite: "我的收藏"
+            case .later: "稍后看"
+            }
+        }
+
+        var scope: String {
+            switch self {
+            case .favorite, .later: rawValue
+            default: "all"
+            }
+        }
+    }
+
+    enum Sort: String, Codable, CaseIterable {
+        case original, titleAscending, titleDescending, newest, oldest
+
+        var title: String {
+            switch self {
+            case .original: "默认顺序"
+            case .titleAscending: "片名升序"
+            case .titleDescending: "片名降序"
+            case .newest: "发行日期从新到旧"
+            case .oldest: "发行日期从旧到新"
+            }
+        }
+
+        func order(_ films: [Film]) -> [Film] {
+            guard self != .original else { return films }
+            return films.sorted { left, right in
+                if self == .titleAscending || self == .titleDescending {
+                    let order = left.title.localizedStandardCompare(right.title)
+                    return self == .titleAscending ? order == .orderedAscending : order == .orderedDescending
+                }
+                guard let a = left.releaseDate, !a.isEmpty else { return false }
+                guard let b = right.releaseDate, !b.isEmpty else { return true }
+                return self == .newest ? a > b : a < b
+            }
+        }
+    }
+
+    struct Row: Codable, Identifiable, Hashable {
+        let id: Slot
+        var visible = true
+        var source: Source
+        var sort = Sort.original
+        var libraryID = ""
+
+        init(_ slot: Slot) {
+            id = slot
+            source = slot.defaultSource ?? .recent
+        }
+
+        var usesLibrary: Bool { !libraryID.isEmpty }
+        var needsQuery: Bool {
+            usesLibrary || source == .favorite || source == .later || (source == .recent && sort != .original)
+        }
+
+        func usesIndex(emby: Bool) -> Bool {
+            usesLibrary || (emby && sort != .original)
+        }
+
+        var browseFilters: DiscoverFilters {
+            DiscoverFilters(scope: source.scope, sort: arguments["sort"] ?? "recent",
+                            ascending: sort == .titleAscending || sort == .oldest)
+        }
+
+        var arguments: [String: String] {
+            let field: String
+            switch sort {
+            case .original: field = "recent"
+            case .titleAscending, .titleDescending: field = "title"
+            case .newest, .oldest: field = "release"
+            }
+            let ascending = sort == .titleAscending || sort == .oldest
+            return ["scope": source.scope, "library": libraryID, "sort": field,
+                    "ascending": ascending ? "1" : "0", "offset": "0", "limit": "60"]
+        }
+
+        func preview(_ films: [Film]) -> [Film] {
+            switch id {
+            case .recent: CatalogPresentation.recent(films)
+            default: Array(films.prefix(20))
+            }
+        }
+    }
+
+    var rows = Slot.allCases.map(Row.init)
+    var visible: [Row] { rows.filter(\.visible) }
+
+    mutating func move(_ id: Slot, by amount: Int) {
+        guard let index = rows.firstIndex(where: { $0.id == id }),
+              rows.indices.contains(index + amount) else { return }
+        rows.swapAt(index, index + amount)
+    }
+
+    static func key(_ namespace: String) -> String { "beach.home.layout.v1.\(namespace)" }
+
+    static func load(namespace: String, defaults: UserDefaults = .standard) -> Self {
+        guard let data = defaults.data(forKey: key(namespace)), data.count <= 64 * 1024,
+              var layout = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        var seen = Set<Slot>()
+        layout.rows = layout.rows.filter { seen.insert($0.id).inserted }
+        for slot in Slot.allCases where !seen.contains(slot) { layout.rows.append(Row(slot)) }
+        return layout
+    }
+
+    func save(namespace: String, defaults: UserDefaults = .standard) {
+        guard !namespace.isEmpty, let data = try? JSONEncoder().encode(self) else { return }
+        defaults.set(data, forKey: Self.key(namespace))
+    }
+
+    static func remove(namespace: String, defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key(namespace))
+    }
+}
+
+extension EmbyStore {
+    // Filter the full local index before imposing the shelf limit. A merged
+    // card may belong to more than one selected library.
+    func homeFilms(_ row: HomeLayout.Row, seed: Int) throws -> [Film] {
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        if row.usesLibrary && !selectedLibraries().contains(where: { $0.id == row.libraryID }) {
+            throw BeachError("媒体库已不可用，请在编辑首页中重新选择。")
+        }
+        let films: [Film]
+        switch row.source {
+        case .continuing:
+            films = viewed().filter { $0.state.resume != nil }
+        case .recommended:
+            films = suggestions(seed: seed, limit: cards.count, offset: 0).items
+        case .favorite, .later, .recent:
+            return row.sort.order(filter(row.arguments))
+        }
+        let matching = row.usesLibrary ? films.filter { film in
+            groups[film.id]?.contains(where: { $0.library.id == row.libraryID }) == true
+        } : films
+        return row.sort.order(matching)
+    }
+}

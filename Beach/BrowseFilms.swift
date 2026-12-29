@@ -50,7 +50,8 @@ struct BrowseFilms: View {
                          "unwatched": "未看过", "rated": "我的评分", "history": "观看历史"]
 
     init(searchMode: Bool = false, scope: String = "all",
-         facet: BeachFollow? = nil, playlist: BeachPlaylist? = nil, smart: SmartPlaylist? = nil) {
+         facet: BeachFollow? = nil, playlist: BeachPlaylist? = nil, smart: SmartPlaylist? = nil,
+         initialFilters: DiscoverFilters? = nil) {
         self.searchMode = searchMode
         self.facet = facet
         self.playlist = playlist
@@ -59,7 +60,7 @@ struct BrowseFilms: View {
         let initialSort = scope == "history" ? "played" : (facet == nil ? "recent" : "release")
         _smart = State(initialValue: smart)
         _query = State(initialValue: smart?.query ?? "")
-        _filters = State(initialValue: smart?.filters ?? DiscoverFilters(scope: scope, sort: initialSort))
+        _filters = State(initialValue: smart?.filters ?? initialFilters ?? DiscoverFilters(scope: scope, sort: initialSort))
     }
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }

@@ -2,12 +2,27 @@ import SwiftUI
 
 struct NativeCatalog: View {
     @Environment(BeachSession.self) private var session
+
+    var body: some View {
+        AccountCatalog(namespace: session.videoNamespace).id(ObjectIdentifier(session))
+    }
+}
+
+private struct AccountCatalog: View {
+    @Environment(BeachSession.self) private var session
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let namespace: String
+    @State private var layout: HomeLayout
+    @State private var editing = false
     @State private var changing = false
     @State private var seed = 0
     @State private var showTop = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     private enum Anchor: Hashable { case top }
+
+    init(namespace: String) {
+        self.namespace = namespace
+        _layout = State(initialValue: HomeLayout.load(namespace: namespace))
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -23,94 +38,97 @@ struct NativeCatalog: View {
                         }
                     }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("编辑首页", systemImage: "slider.horizontal.3") { editing = true }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink { BeachAssistant() } label: {
+                        Label("AI 助手", systemImage: "sparkles")
+                    }
+                }
             }
         }
-    }
-
-    private var catalog: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 24) {
-                CatalogShortcuts(seed: seed)
-                    .id(Anchor.top)
-                    .onAppear { showTop = false }
-                    .onDisappear { showTop = true }
-                if let message = session.homeError {
-                    RetryStrip(message: message) { await session.refresh() }
-                }
-                if let home = session.home {
-                    if session.indexingEmby {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("正在更新 Emby 媒体库").font(.caption).foregroundStyle(.secondary)
-                        }.padding(.horizontal)
-                    }
-                    if !home.continuing.isEmpty {
-                        ContinueShelf(films: home.continuing)
-                    }
-                    if !home.recent.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            NavigationLink {
-                                BrowseFilms()
-                            } label: {
-                                HStack {
-                                    Text("最近入库").font(.title3.bold())
-                                    Spacer()
-                                    HStack(spacing: 4) {
-                                        Text("全部").font(.subheadline)
-                                        Image(systemName: "chevron.right").font(.caption.bold())
-                                    }.foregroundStyle(Color.beachAccent)
-                                }
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("查看全部最近入库影片")
-                            .padding(.horizontal)
-                            FilmGrid(films: CatalogPresentation.recent(home.recent), home: true)
-                        }
-                    }
-                    DiscoverWalls()
-                    if !home.recommended.isEmpty {
-                        HStack {
-                            NavigationLink {
-                                RecommendationLibrary(hidden: false, initialSeed: seed)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Text("为你推荐").font(.title3.bold())
-                                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
-                                }.frame(minHeight: 44)
-                            }.buttonStyle(.plain).accessibilityAddTraits(.isHeader)
-                            Spacer()
-                            if changing { ProgressView() }
-                            Button("换一批", systemImage: "shuffle") {
-                                Task { await shuffle() }
-                            }.font(.subheadline).disabled(changing)
-                        }.padding(.horizontal).padding(.bottom, -10)
-                        FilmGrid(films: home.recommended, recommendation: true, home: true)
-                    }
-                    if home.recent.isEmpty && home.continuing.isEmpty && home.recommended.isEmpty {
-                        ContentUnavailableView("资料库还没有影片", systemImage: "film")
-                    }
-                } else if session.homeError == nil {
-                    LoadingGrid()
-                } else {
-                    Button("服务器设置") { session.editingServer = true }
-                        .frame(maxWidth: .infinity)
-                }
-            }.padding(.vertical)
-        }
-        .beachBackground()
-        .navigationTitle("Beach")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                NavigationLink { BeachAssistant() } label: {
-                    Label("AI 助手", systemImage: "sparkles")
-                }
+        .sheet(isPresented: $editing) {
+            HomeEditor(layout: layout) { updated in
+                guard session.videoNamespace == namespace else { return }
+                updated.save(namespace: namespace)
+                layout = updated
             }
         }
         .onChange(of: session.revision) { _, _ in seed = 0 }
         .refreshable { await session.refresh() }
+    }
+
+    private var catalog: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                Color.clear.frame(height: 1).id(Anchor.top)
+                    .onAppear { showTop = false }
+                    .onDisappear { showTop = true }
+                if layout.visible.isEmpty {
+                    ContentUnavailableView {
+                        Label("首页板块已隐藏", systemImage: "rectangle.stack")
+                    } description: {
+                        Text("当前账号未显示任何板块。")
+                    } actions: {
+                        Button("编辑首页") { editing = true }
+                    }
+                } else {
+                    if let message = session.homeError {
+                        RetryStrip(message: message) { await session.refresh() }.padding(.bottom)
+                    }
+                    if session.indexingEmby {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在更新 Emby 媒体库").font(.caption).foregroundStyle(.secondary)
+                        }.padding([.horizontal, .bottom])
+                    }
+                    ForEach(layout.visible) { row in
+                        section(row).padding(.bottom, 20)
+                    }
+                    if session.home == nil && layout.visible.contains(where: { $0.id.defaultSource != nil }) {
+                        if session.homeError == nil {
+                            LoadingGrid()
+                        } else {
+                            Button("服务器设置") { session.editingServer = true }.frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+            }.padding(.top, 12)
+        }
+        .beachBackground()
+        .navigationTitle("Beach")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder
+    private func section(_ row: HomeLayout.Row) -> some View {
+        switch row.id {
+        case .search:
+            NavigationLink {
+                BrowseFilms(searchMode: true)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                    Text("搜索片名、番号、演员").multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .frame(minHeight: 46)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain).padding(.horizontal)
+        case .shortcuts:
+            CatalogShortcuts(seed: seed)
+        case .walls:
+            if session.home != nil { DiscoverWalls() }
+        case .continuing, .recent, .recommended:
+            if let home = session.home {
+                HomeFilms(row: row, home: home, seed: seed, changing: changing, shuffle: shuffle)
+                    .id(row)
+            }
+        }
     }
 
     private func shuffle() async {
@@ -133,27 +151,10 @@ private struct CatalogShortcuts: View {
     let seed: Int
 
     var body: some View {
-        VStack(spacing: 16) {
-            NavigationLink {
-                BrowseFilms(searchMode: true)
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass").accessibilityHidden(true)
-                    Text("搜索片名、番号、演员").multilineTextAlignment(.leading)
-                    Spacer(minLength: 0)
-                }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 14).padding(.vertical, 10)
-                .frame(minHeight: 46)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-                .contentShape(Rectangle())
-            }
-            .padding(.horizontal)
-            ViewThatFits(in: .horizontal) {
-                links.padding(.horizontal)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    links.fixedSize(horizontal: true, vertical: false).padding(.horizontal)
-                }
+        ViewThatFits(in: .horizontal) {
+            links.padding(.horizontal)
+            ScrollView(.horizontal, showsIndicators: false) {
+                links.fixedSize(horizontal: true, vertical: false).padding(.horizontal)
             }
         }.buttonStyle(.plain)
     }
@@ -211,29 +212,176 @@ struct RetryStrip: View {
     }
 }
 
-private struct ContinueShelf: View {
-    let films: [Film]
+private struct HomeFilms: View {
+    @Environment(BeachSession.self) private var session
+    let row: HomeLayout.Row
+    let home: BeachHome
+    let seed: Int
+    let changing: Bool
+    let shuffle: () async -> Void
+    @State private var queried: [Film]?
+    @State private var libraryName: String?
+    @State private var failure: String?
+    @State private var attempt = 0
+
+    private var needsQuery: Bool {
+        row.needsQuery || row.usesIndex(emby: session.client.emby != nil)
+    }
+
+    private var queryKey: String {
+        guard needsQuery else { return "" }
+        return "\(session.historyRevision)/\(row.source == .recommended ? seed : 0)/\(attempt)"
+    }
+
+    private var items: [Film]? {
+        if needsQuery { return queried }
+        let films: [Film]
+        switch row.source {
+        case .continuing: films = home.continuing
+        case .recent: films = home.recent
+        case .recommended: films = home.recommended
+        case .favorite, .later: return nil
+        }
+        return row.preview(row.sort.order(films))
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            NavigationLink {
-                WatchHistory(scope: "unfinished")
-            } label: {
-                HStack(spacing: 7) {
-                    Text("继续观看").font(.title3.bold())
-                    Image(systemName: "chevron.right").font(.subheadline.bold()).foregroundStyle(.secondary)
-                }.frame(minHeight: 44).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).padding(.horizontal)
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 12) {
-                    ForEach(films) { film in
-                        FilmCard(film: film, wide: true).frame(width: 232)
+        VStack(alignment: .leading, spacing: 10) {
+            header
+            if let failure {
+                RetryStrip(message: failure) { attempt += 1 }
+            } else if let items {
+                if items.isEmpty {
+                    Text("暂无\(row.source.title)影片").font(.subheadline).foregroundStyle(.secondary).padding(.horizontal)
+                } else if row.id == .continuing {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(alignment: .top, spacing: 12) {
+                            ForEach(items) { film in
+                                FilmCard(film: film, wide: true, recommendation: row.source == .recommended)
+                                    .frame(width: 232)
+                            }
+                        }.scrollTargetLayout()
                     }
-                }.scrollTargetLayout()
+                    .scrollTargetBehavior(.viewAligned)
+                    .contentMargins(.horizontal, 16, for: .scrollContent)
+                } else {
+                    FilmGrid(films: items, recommendation: row.source == .recommended, home: true)
+                }
+            } else {
+                ProgressView().frame(maxWidth: .infinity)
             }
-            .scrollTargetBehavior(.viewAligned)
-            .contentMargins(.horizontal, 16, for: .scrollContent)
+        }
+        .task(id: queryKey) { await load() }
+    }
+
+    private var header: some View {
+        HStack {
+            NavigationLink {
+                destination
+            } label: {
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(row.source.title).font(.title3.bold())
+                        if let libraryName {
+                            Text(libraryName).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    if row.source != .recommended {
+                        Spacer(minLength: 4)
+                        Text("全部").font(.subheadline).foregroundStyle(Color.beachAccent)
+                    }
+                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(.isHeader)
+            if row.source == .recommended {
+                Spacer(minLength: 6)
+                if changing { ProgressView() }
+                Button("换一批", systemImage: "shuffle") { Task { await shuffle() } }
+                    .font(.subheadline).disabled(changing)
+            }
+        }.padding(.horizontal)
+    }
+
+    @ViewBuilder
+    private var destination: some View {
+        if row.usesIndex(emby: session.client.emby != nil) {
+            HomeLibrary(row: row, seed: seed)
+        } else {
+            switch row.source {
+            case .continuing: WatchHistory(scope: "unfinished")
+            case .recommended: RecommendationLibrary(hidden: false, initialSeed: seed)
+            case .favorite, .later, .recent:
+                BrowseFilms(scope: row.source.scope, initialFilters: row.browseFilters)
+            }
+        }
+    }
+
+    private func load() async {
+        guard needsQuery else { return }
+        failure = nil
+        do {
+            let films: [Film]
+            if let store = session.client.emby {
+                let libraries = await store.selectedLibraries()
+                let name = libraries.first { $0.id == row.libraryID }?.name
+                films = try await store.homeFilms(row, seed: seed)
+                try Task.checkCancellation()
+                libraryName = name
+            } else {
+                guard !row.usesLibrary else { throw BeachError("当前媒体库不可用") }
+                let page: LibraryPage = try await session.client.discover("-films", params: row.arguments)
+                let overlay = await session.queue.overlay(page.items)
+                switch row.source {
+                case .favorite: films = overlay.filter { $0.state.favorite }
+                case .later: films = overlay.filter { $0.state.later }
+                default: films = overlay
+                }
+            }
+            try Task.checkCancellation()
+            queried = row.preview(films)
+        } catch {
+            if !Task.isCancelled { failure = readableError(error) }
+        }
+    }
+}
+
+private struct HomeLibrary: View {
+    @Environment(BeachSession.self) private var session
+    let row: HomeLayout.Row
+    let seed: Int
+    @State private var films: [Film]?
+    @State private var failure: String?
+
+    var body: some View {
+        ScrollView {
+            if let failure {
+                RetryStrip(message: failure, retry: load)
+            } else if let films {
+                if films.isEmpty {
+                    ContentUnavailableView("暂无影片", systemImage: "film")
+                } else {
+                    FilmGrid(films: films, recommendation: row.source == .recommended)
+                }
+            } else { LoadingGrid() }
+        }
+        .beachBackground()
+        .navigationTitle(row.source.title)
+        .task(id: session.historyRevision) { await load() }
+    }
+
+    private func load() async {
+        failure = nil
+        do {
+            guard let store = session.client.emby else { throw BeachError("当前媒体库不可用") }
+            let results = try await store.homeFilms(row, seed: seed)
+            try Task.checkCancellation()
+            films = results
+        } catch {
+            if !Task.isCancelled { failure = readableError(error) }
         }
     }
 }

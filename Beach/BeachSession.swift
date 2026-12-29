@@ -350,6 +350,7 @@ final class BeachSession {
         await viewing.invalidate()
         try? await VideoDisk.shared.clear(namespace: videoNamespace)
         UserDefaults.standard.removeObject(forKey: VideoPreferences.librariesKey(namespace: videoNamespace))
+        HomeLayout.remove(namespace: videoNamespace)
         await queue.clear()
         await cache.clear()
     }
