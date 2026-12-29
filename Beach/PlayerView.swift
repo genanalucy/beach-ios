@@ -566,7 +566,7 @@ struct PlayerView: View {
     private func sampleVideo() async {
         if let current = stream {
             let status = await session.videos.sample(current, position: playback.position, duration: playback.duration,
-                active: phase == .active && playback.ready && transfer == nil && !terminal && !stowed,
+                active: phase == .active && playback.ready && playback.playing && transfer == nil && !terminal && !stowed,
                 scrubbing: scrub != nil)
             guard current === stream, !Task.isCancelled else { return }
             snapshot = status

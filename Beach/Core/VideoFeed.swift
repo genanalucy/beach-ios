@@ -243,16 +243,30 @@ actor VideoFeed {
         guard let disk else { return VideoSnapshot(downloaded: http.downloaded) }
         persist = save
         let next = Self.readWindow(position: position, duration: duration, total: total, limit: limit)
-        if let offset = aheadOffset, !next.contains(offset) || self.wifiOnly != wifiOnly {
-            aheadTask?.cancel()
-            // A player can still need the partial block after prefetch stops.
-            // Only a network policy change forces it to retry under its own rules.
-            if self.wifiOnly != wifiOnly { pending[offset]?.initial.cancel() }
-        }
+        let movedBack = next.lowerBound < window.lowerBound
+        let outside = aheadOffset.map { !next.contains($0) } ?? (next != window)
+        let policyChanged = self.wifiOnly != wifiOnly
         window = next
         self.wifiOnly = wifiOnly
+        if let task = aheadTask, policyChanged || outside || !save {
+            task.cancel()
+            // A player can still need the partial block after prefetch stops.
+            // Only a network policy change forces it to retry under its own rules.
+            if policyChanged, let offset = aheadOffset { pending[offset]?.initial.cancel() }
+            await task.value
+        }
         let ranges = await disk.ranges(namespace: namespace, key: key)
-        if aheadTask == nil, confirmed, !closed, persist, Date() >= retryAfter, !window.isEmpty {
+        // A rewind can leave the old request within the new window but
+        // ahead of an uncached gap. Keep it only if playback can reach it.
+        if movedBack, next == window, let task = aheadTask {
+            let start = next.lowerBound
+            let firstGap = ranges.first(where: { $0.contains(start) })?.upperBound ?? start
+            if aheadOffset.map({ $0 > firstGap }) ?? true {
+                task.cancel()
+                await task.value
+            }
+        }
+        if next == window, aheadTask == nil, confirmed, !closed, persist, Date() >= retryAfter, !window.isEmpty {
             aheadTask = Task(priority: .utility) { await self.prefetch(ranges) }
         }
         let length = Double(total)
@@ -262,7 +276,7 @@ actor VideoFeed {
     }
 
     private func prefetch(_ cached: [Range<Int64>]) async {
-        defer { aheadTask = nil; aheadOffset = nil }
+        defer { aheadTask = nil }
         guard let disk else { return }
         var cursor = window.lowerBound
         while !closed, persist, Date() >= retryAfter, !Task.isCancelled, window.contains(cursor) {
@@ -277,6 +291,7 @@ actor VideoFeed {
             // A demand read can take priority while free space is checked.
             guard !closed, pending.isEmpty, window.contains(cursor), !Task.isCancelled else { return }
             aheadOffset = cursor
+            defer { aheadOffset = nil }
             do {
                 let bytes = try await read(cursor, speculative: true, wifiOnly: wifiOnly)
                 cursor += Int64(bytes.count)
