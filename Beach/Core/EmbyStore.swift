@@ -109,6 +109,8 @@ actor EmbyStore {
     var details: [String: EmbyMovie] = [:]
     var extras: [Int: (FilmExtras, String?)] = [:]
     var checkins: [String: EmbyPlaybackReport] = [:]
+    var progressReport: (playback: EmbyPlaybackReport, task: Task<Void, Error>)?
+    var stopping: [UUID: Task<Void, Error>] = [:]
     var searchText: [Int: String] = [:]
     var ranking: (seed: Int, hidden: Bool, related: Int?, follows: [BeachFollow], rows: [(Int,String)])?
     private var reconciled: Date?

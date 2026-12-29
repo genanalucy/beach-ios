@@ -4,6 +4,7 @@ import Foundation
 struct WatchMeter {
     private static let minimumWatchTime: Double = 5
     private var qualified = false
+    private var lastSavedPosition: Double?
     private var previous: (time: Double, position: Double)?
     private(set) var seconds: Double = 0
     private var hours: [Date: Double] = [:]
@@ -34,6 +35,14 @@ struct WatchMeter {
     mutating func interrupt(seek: Bool = false) {
         previous = nil
         if seek { seeks += 1 }
+    }
+
+    // MPV may notify pause synchronously, then the view saves again on exit.
+    mutating func drain(at position: Double) -> (Double, Int, [Date: Double])? {
+        guard position != lastSavedPosition || seconds > 0 || seeks > 0 else { return nil }
+        guard let sample = drain() else { return nil }
+        lastSavedPosition = position
+        return sample
     }
 
     // Pausing or seeking before the first report must not discard time already watched.

@@ -385,6 +385,7 @@ struct PlayerView: View {
     }
 
     private func closePlayer() {
+        abortTransfer()
         playback.stop()
         onClose()
     }
@@ -425,10 +426,14 @@ struct PlayerView: View {
                                   mode: preference, kernel: playback.player.kernel)
     }
 
+    private func abortTransfer() {
+        transfer?.abort()
+        transfer = nil
+    }
+
     private func recover(_ request: SourceTransfer) {
         guard transfer === request else { return }
-        request.abort()
-        transfer = nil
+        abortTransfer()
         if request.wasPlaying && !terminal { playback.player.play() }
         reveal()
     }
@@ -446,7 +451,7 @@ struct PlayerView: View {
         do {
             let link = try await request.prepare(session: session, film: film, cacheMS: cacheMS)
             try Task.checkCancellation()
-            guard transfer === request, phase == .active else { recover(request); return }
+            guard transfer === request, phase == .active, !terminal else { recover(request); return }
             onStop(playback.position)
             subtitles.changedSource()
             playback.subtitleIndex = subtitles.vlcIndex
@@ -595,8 +600,7 @@ struct PlayerView: View {
             UIApplication.shared.isIdleTimerDisabled = previousIdle
             if independentBrightness { levels.restoreBrightness() }
             remote.end()
-            transfer?.abort()
-            transfer = nil
+            abortTransfer()
             frames.reset()
             stream?.stop()
             stream = nil
@@ -708,6 +712,7 @@ struct PlayerView: View {
         }
         .onChange(of: terminal) { _, ended in
             if ended {
+                abortTransfer()
                 frames.reset()
                 let bypass = playback.failed && !playback.advanced && stream != nil && allowSegments
                     && !(embyRelay && playback.startupTimedOut)
@@ -771,11 +776,18 @@ struct PlayerView: View {
     private func configureRemote() {
         guard !terminal else { return }
         let engine = playback
+        let pending = $transfer
         remote.begin(title: title,
-                     toggle: { [weak engine] in engine?.toggle() },
-                     seek: { [weak engine] in engine?.seek($0) },
+                     toggle: { [weak engine] in
+                         guard pending.wrappedValue == nil else { return }
+                         engine?.toggle()
+                     },
+                     seek: { [weak engine] position in
+                         guard pending.wrappedValue == nil else { return }
+                         engine?.seek(position)
+                     },
                      skip: { [weak engine] step in
-                         guard let engine else { return }
+                         guard pending.wrappedValue == nil, let engine else { return }
                          engine.seek(engine.position + step)
                      })
         updateRemote()
@@ -1654,7 +1666,10 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     func stop() {
         guard progress != nil else { return }
         cancelQueuedSeek()
-        save()
+        if !ended && !failed {
+            position = livePosition
+            save()
+        }
         progress = nil
         subtitles = []
         player.stop()
@@ -1770,8 +1785,8 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     private func save() {
-        guard !ended, position > 0, duration > 0, resume == 0 else { return }
-        guard let (watched, seeks, hours) = watch.drain() else { return }
+        guard !ended, !failed, position > 0, duration > 0, resume == 0 else { return }
+        guard let (watched, seeks, hours) = watch.drain(at: position) else { return }
         progress?(position, duration, false, watched, seeks, hours)
         lastSave = Date()
     }
@@ -1846,10 +1861,12 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             ended = true
             playing = false
             ready = false
+            if duration > 0 { position = duration }
             if let (watched, seeks, hours) = watch.drain() {
                 progress?(duration, duration, true, watched, seeks, hours)
             }
         } else {
+            position = livePosition
             save()
             failed = true
             playing = false
