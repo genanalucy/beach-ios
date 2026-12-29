@@ -179,8 +179,9 @@ final class BeachSession {
                 if let source = startingSource, case .progress(let position, let duration, _, _, _) = change {
                     await store.begin(source, position: position, paused: position >= duration, playbackReport: playbackReport)
                 }
-                if case .progress = change, let source = current.selectedSource, await store.isWaitingForStop(source) {
-                    // A slow stop must not hold later samples or an immediate exit in NowPlaying's queue.
+                if case .progress = change {
+                    // NowPlaying orders local samples. A slow Progress or Stopped
+                    // response must not block the next save, switch or exit.
                     Task { await synchronize() }
                 } else {
                     await synchronize()

@@ -3,10 +3,6 @@ import Foundation
 extension EmbyStore {
     var pendingCount: Int { local.pending.count }
 
-    func isWaitingForStop(_ source: BeachSource) -> Bool {
-        stopping.values.contains { $0.item == source.itemID }
-    }
-
     func takeReconciledFilms() -> [Film] {
         defer { reconciledFilmIDs.removeAll() }
         return reconciledFilmIDs.compactMap { cards[$0] }
@@ -100,6 +96,14 @@ extension EmbyStore {
             if local.pending.contains(where: { $0.item == source.itemID && $0.isManualPlaybackEdit }) {
                 return
             }
+            // If Progress failed above, this stop was never sent. A matching
+            // position on another device must still count as a conflict.
+            if let sample, let index = local.pending.firstIndex(where: {
+                $0.item == sample.item && $0.field == "progress"
+            }) {
+                local.pending[index].previousStop = sample.target
+                if local.pending[index].nonce != nonce { try saveLocal() }
+            }
             try await api.report(id:source.itemID,sourceID:source.mediaID,playback:playback,
                                  position:position,paused:true,event:.stop)
             guard !erased, let sample,
@@ -179,19 +183,11 @@ extension EmbyStore {
             }
             let previous = local.pending.first(where: matches)
             let playback: EmbyPlaybackReport?
-            var previousStop: EmbyUserData?
             switch field {
             case "progress":
                 playback = playbackReport ?? checkins[source.id]
-                previousStop = previous?.previousStop
-                if let previous, let playback, previous.playback != playback {
-                    if let prior = previous.playback,
-                       finishedCheckins[previous.item + ":" + previous.source]?.contains(prior.sessionID) == true {
-                        previousStop = previous.target
-                    }
-                    if checkins[source.id] != playback {
-                        queuedStarts[source.id] = (playback, next.position, false, false)
-                    }
+                if let previous, let playback, previous.playback != playback, checkins[source.id] != playback {
+                    queuedStarts[source.id] = (playback, next.position, false, false)
                 }
             case "history":
                 playback = local.pending.last(where: { matches($0) && $0.field != "played" })?.playback
@@ -202,7 +198,8 @@ extension EmbyStore {
             local.pending.removeAll(where: matches)
             local.pending.append(SourceEdit(item:source.itemID,source:source.mediaID,field:field,
                                             before:previous?.before ?? before,target:next,playback:playback,
-                                            previousStop:previousStop))
+                                            previousStop:field == "progress" ? previous?.previousStop : nil,
+                                            previousProgress:field == "progress" ? previous?.previousProgress : nil))
         }
         local.personal.films[id] = pref
         try saveLocal()
@@ -272,7 +269,8 @@ extension EmbyStore {
             let collision: Bool
             switch change.field {
             case "favorite": collision = remote.favorite != change.before.favorite
-            case "progress" where change.previousStop.map({ matchesStop($0, remote) }) == true:
+            case "progress" where change.previousStop.map({ matchesReport($0, remote) }) == true ||
+                                  change.previousProgress.map({ matchesReport($0, remote) }) == true:
                 collision = false
             default: collision = !samePlaybackDate(remote.lastPlayed, change.before.lastPlayed) ||
                 abs(remote.position - change.before.position) >= 2 || remote.played != change.before.played ||
@@ -311,6 +309,7 @@ extension EmbyStore {
                 }) {
                     local.pending[next].before = remote
                     local.pending[next].previousStop = nil
+                    local.pending[next].previousProgress = nil
                     let sourceKey = change.item + ":" + local.pending[next].source
                     if change.field == "history", let active = checkins[sourceKey], active == local.pending[next].playback {
                         unconfirmedCheckins.insert(sourceKey)
@@ -356,6 +355,10 @@ extension EmbyStore {
                                      position:start.position,paused:start.paused,event:.start)
                 guard !erased, checkins[key] == playback else { return }
             }
+            // Keep only a sample actually being sent. The next local save
+            // persists it alongside the replacement, without an extra disk write.
+            guard let index = local.pending.firstIndex(where: { $0.nonce == change.nonce }) else { return }
+            local.pending[index].previousProgress = change.target
             try await api.report(id:change.item,sourceID:change.source,playback:playback,
                                  position:change.target.position,paused:false,event:.progress)
         } catch {
@@ -364,11 +367,11 @@ extension EmbyStore {
         }
         guard !erased else { throw CancellationError() }
         if checkins[key] == playback { unconfirmedCheckins.remove(key) }
-        // A waiting stop needs this acknowledgement before it can be retried.
-        // Never advance a different session's baseline.
+        // A replacement may already have saved its final position. Only
+        // advance its baseline if it inherited this exact in-flight sample.
         guard local.pending.contains(where: {
             $0.replaces(change) || ($0.item == change.item && $0.field == "progress" &&
-            $0.source == change.source && $0.playback == playback)
+            $0.previousProgress == change.target)
         }) else { return }
         var user = indexedUser(change.item) ?? change.before
         if let verified, user == initial { user = verified }
@@ -390,6 +393,7 @@ extension EmbyStore {
             if local.pending[index].nonce == change.nonce { local.pending.remove(at: index) }
             else {
                 local.pending[index].before = user
+                local.pending[index].previousProgress = nil
                 local.pending[index].previousStop = nil
             }
             try saveLocal()
@@ -400,10 +404,11 @@ extension EmbyStore {
         }
     }
 
-    private func matchesStop(_ stop: EmbyUserData, _ remote: EmbyUserData) -> Bool {
-        stop.lastPlayed != nil && samePlaybackDate(stop.lastPlayed, remote.lastPlayed) &&
-            abs(stop.position - remote.position) < 0.0000001 && stop.played == remote.played &&
-            (stop.playCountMissing == true || remote.playCountMissing == true || stop.playCount == remote.playCount)
+    private func matchesReport(_ sample: EmbyUserData, _ remote: EmbyUserData) -> Bool {
+        sample.lastPlayed != nil && samePlaybackDate(sample.lastPlayed, remote.lastPlayed) &&
+            (sample.position * 10_000_000).rounded() == (remote.position * 10_000_000).rounded() &&
+            sample.played == remote.played &&
+            (sample.playCountMissing == true || remote.playCountMissing == true || sample.playCount == remote.playCount)
     }
 
     private func samePlaybackDate(_ lhs: String?, _ rhs: String?) -> Bool {

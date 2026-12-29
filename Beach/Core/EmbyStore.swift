@@ -53,6 +53,8 @@ struct SourceEdit: Codable {
     var playback: EmbyPlaybackReport?
     // A replaced stop may have reached Emby even when we lost its response.
     var previousStop: EmbyUserData?
+    // A final stop can also replace a Progress request still on the wire.
+    var previousProgress: EmbyUserData?
     var nonce = UUID()
 }
 
