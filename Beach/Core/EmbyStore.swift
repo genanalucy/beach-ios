@@ -104,6 +104,7 @@ actor EmbyStore {
     var local: EmbyLocal
     var groups: [Int: [IndexedMovie]] = [:]
     var cards: [Int: Film] = [:]
+    private(set) var historyDates: [Int: String] = [:]
     var ordered: [Int] = []
     var details: [String: EmbyMovie] = [:]
     var extras: [Int: (FilmExtras, String?)] = [:]
@@ -355,6 +356,7 @@ actor EmbyStore {
             if groups[id]?.isEmpty == true {
                 groups[id] = nil
                 cards[id] = nil
+                historyDates[id] = nil
                 searchText[id] = nil
             } else {
                 groups[id]?.sort { priority[$0.library.id, default: 0] < priority[$1.library.id, default: 0] }
@@ -371,6 +373,7 @@ actor EmbyStore {
         searchText.removeAll(keepingCapacity: true)
         groups = Dictionary(grouping: rows) { beachID($0.key) }
         cards.removeAll(keepingCapacity: true)
+        historyDates.removeAll(keepingCapacity: true)
         extras.removeAll()
         details.removeAll()
         sortCards()
@@ -455,6 +458,8 @@ actor EmbyStore {
             film.state.leaveRatio = latest.1.leaveRatio
         }
         cards[id] = film
+        // The resume position and sort date must reflect the same pending edits.
+        historyDates[id] = latest?.0
         searchText[id] = searchable(film)
     }
 

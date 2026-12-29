@@ -39,11 +39,7 @@ extension EmbyStore {
     }
 
     func last(_ id: Int) -> String {
-        groups[id]?.compactMap { row -> String? in
-            var value = row.movie.user
-            for change in local.pending where change.item == row.movie.id { change.apply(to: &value) }
-            return value.historyDate
-        }.max() ?? ""
+        historyDates[id] ?? ""
     }
 
     func viewed() -> [Film] {
