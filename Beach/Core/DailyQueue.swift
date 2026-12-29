@@ -90,6 +90,8 @@ actor DailyQueue {
 
     struct Report {
         var states: [Int: FilmState] = [:]
+        var confirmedStates: [Int: FilmState] = [:]
+        var progressConflicts = Set<Int>()
         var playlistIDs: [Int: Int] = [:]
         var conflicts = 0
         var pending = 0
@@ -101,6 +103,8 @@ actor DailyQueue {
     private var records: Records
     private var unreadable: Bool
     private var active: Task<Report, Error>?
+    // A page requested before a sync can arrive after its pending edit is gone.
+    private var confirmed: [Int: FilmState] = [:]
     // Keep this playback's last confirmed revision across sync batches.
     private var progressReceipts: [Int: (session: UUID, base: Int, version: Int)] = [:]
     private var currentPlayback: UUID?
@@ -145,6 +149,7 @@ actor DailyQueue {
     }
 
     private func cancelSync() {
+        confirmed.removeAll()
         progressReceipts.removeAll()
         currentPlayback = nil
         conflictedPlaybacks.removeAll()
@@ -166,9 +171,16 @@ actor DailyQueue {
         try? FileManager.default.removeItem(at: file)
     }
 
+    private func reconciled(_ film: Film) -> Film {
+        guard let state = confirmed[film.id] else { return film }
+        var result = film
+        result.state = film.state.merging(state)
+        return result
+    }
+
     func overlay(_ film: Film) -> Film {
         var result = film
-        result.state = overlay(film.state, id: film.id)
+        result.state = overlay(reconciled(film).state, id: film.id)
         return result
     }
 
@@ -186,8 +198,13 @@ actor DailyQueue {
     func overlay(_ films: [Film]) -> [Film] { films.map(overlay) }
 
     func overlayHistory(_ rows: [HistoryItem], scope: String) -> [HistoryItem] {
-        rows.compactMap { original in
+        guard !invalidated else { return [] }
+        return rows.compactMap { original in
             var row = original
+            // Sync omits the timestamp, play count and completion flag. Only a
+            // current history row can tell a clear from a seek back to zero.
+            if let state = confirmed[row.id],
+               row.film.state.versions.progress < state.versions.progress { return nil }
             if let pending = records.changes.first(where: { $0.id == row.id && $0.edit.field == "progress" }),
                pending.version >= row.film.state.versions.progress,
                case .history(let complete) = pending.edit {
@@ -199,16 +216,23 @@ actor DailyQueue {
         }
     }
 
-    func overlay(_ home: BeachHome) async -> BeachHome {
+    func overlay(_ home: BeachHome, save: Bool = false) async -> BeachHome {
+        if save {
+            // Persist only server state. Pending watched seconds are a delta.
+            let fresh = BeachHome(continuing: home.continuing.map(reconciled).filter { $0.state.resume != nil },
+                                  recent: home.recent.map(reconciled), recommended: home.recommended.map(reconciled))
+            await cache?.writeHome(fresh)
+        }
+        let recent = records.changes.contains { $0.edit.field == "progress" } ? await cache?.recent() ?? [] : []
         var result = BeachHome(continuing: overlay(home.continuing).filter { $0.state.resume != nil },
                                recent: overlay(home.recent), recommended: overlay(home.recommended))
         let updates = records.changes.filter { $0.edit.field == "progress" }
         guard !updates.isEmpty else { return result }
-        let recent = await cache?.recent() ?? []
         // Pending watch time is a delta. Apply it to the original record only once.
         let candidates = home.continuing + home.recent + home.recommended + recent
         for update in updates {
             guard let film = candidates.first(where: { $0.id == update.id }) else { continue }
+            guard update.version >= reconciled(film).state.versions.progress else { continue }
             let current = overlay(film)
             result.continuing.removeAll { $0.id == current.id }
             if current.state.resume != nil { result.continuing.insert(current, at: 0) }
@@ -357,6 +381,7 @@ actor DailyQueue {
             report.errorMessage = error.localizedDescription
         }
         guard generation == epoch else { throw CancellationError() }
+        report.confirmedStates = report.states
         for (id, state) in report.states { report.states[id] = overlay(state, id: id) }
         report.pending = count
         return report
@@ -400,6 +425,7 @@ actor DailyQueue {
                 try persist(next)
                 report.conflicts += 1
                 report.states[change.id] = FilmState()
+                confirmed[change.id] = nil
                 progressReceipts[change.id] = nil
                 await cache?.forget(id: change.id)
                 continue
@@ -428,10 +454,15 @@ actor DailyQueue {
                 }
             }
             try persist(next)
+            confirmed[change.id] = reply.state
             recordProgress(change, reply: reply)
-            if reply.conflict { report.conflicts += 1 }
+            if reply.conflict {
+                report.conflicts += 1
+                if change.edit.field == "progress" { report.progressConflicts.insert(change.id) }
+            }
             report.states[change.id] = reply.state
-            await cache?.update(id: change.id, state: reply.state)
+            await cache?.update(id: change.id, state: reply.state,
+                                promote: !reply.conflict && change.edit.field == "progress")
         }
         while !records.listChanges.isEmpty {
             try Task.checkCancellation()

@@ -100,8 +100,7 @@ final class BeachSession {
 
     func start() async {
         if let home {
-            await cache.writeHome(home)
-            self.home = await queue.overlay(home)
+            self.home = await queue.overlay(home, save: true)
             await synchronize()
         } else {
             if let cached = await cache.readHome() { home = await queue.overlay(cached) }
@@ -121,8 +120,9 @@ final class BeachSession {
         do {
             let fresh = try await client.home()
             guard !erased, !Task.isCancelled else { return }
-            await cache.writeHome(fresh)
-            home = await queue.overlay(fresh)
+            let current = await queue.overlay(fresh, save: true)
+            guard !erased, !Task.isCancelled else { return }
+            home = current
             homeError = nil
             revision += 1
             if let store = client.emby, indexing == nil {
@@ -241,6 +241,7 @@ final class BeachSession {
                 return
             }
             let edited = try await queue.enqueue(change, for: displayed(film))
+            guard !erased else { return }
             states[film.id] = edited.state
             if change.field == "progress" { updateContinuing(edited) }
             await synchronize()
@@ -288,15 +289,42 @@ final class BeachSession {
             guard pending > 0 else { syncError = nil; continue }
             do {
                 let result = try await queue.sync(using: client)
+                // Only the visible list was changed optimistically. Recover
+                // conflicted cards at their confirmed positions, even after a clear.
+                let saved = result.progressConflicts.isEmpty ? nil : await cache.readHome()
+                guard !erased else { return }
                 playlistIDs.merge(result.playlistIDs) { _, new in new }
                 personalRevision += 1
                 pending = result.pending + (await client.emby?.pendingCount ?? 0)
                 conflicts += result.conflicts
+                // These rows can later be saved with a recommendation change.
+                // Keep the server snapshot free of optimistic watched-time deltas.
+                if var current = home, !result.confirmedStates.isEmpty {
+                    func applyingReceipt(_ film: Film) -> Film {
+                        guard let state = result.confirmedStates[film.id] else { return film }
+                        var updated = film
+                        updated.state = film.state.merging(state)
+                        return updated
+                    }
+                    current.recent = current.recent.map(applyingReceipt)
+                    current.recommended = current.recommended.map(applyingReceipt)
+                    home = current
+                }
                 for (id, state) in result.states {
                     states[id] = state
                     if let film = home?.continuing.first(where: { $0.id == id }) {
-                        updateContinuing(displayed(film))
+                        let updated = displayed(film)
+                        home?.updateContinuing(updated, promote: false)
                     }
+                }
+                if let saved, var current = home {
+                    for (index, film) in saved.continuing.enumerated() where result.progressConflicts.contains(film.id) {
+                        let restored = displayed(film)
+                        guard restored.state.resume != nil, restored.state.pendingPlayback == nil else { continue }
+                        current.continuing.removeAll { $0.id == film.id }
+                        current.continuing.insert(restored, at: min(index, current.continuing.count))
+                    }
+                    home = current
                 }
                 playlists = await queue.playlists()
                 syncError = result.errorMessage
@@ -349,7 +377,7 @@ final class BeachSession {
                                                          openingPendingPlayback: openingPendingPlayback)
                     guard !erased else { return }
                     states[film.id] = edited.state
-                    updateContinuing(edited)
+                    if edited.state.pendingPlayback == id { updateContinuing(edited) }
                     Task { await synchronize() }
                 } catch { if !erased { notice = readableError(error) } }
             }

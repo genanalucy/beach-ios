@@ -14,10 +14,17 @@ struct WatchHistory: View {
 
     init(scope: String = "all") { _scope = State(initialValue: scope) }
 
-    private var filter: String { "\(scope)|\(search)" }
+    private var filter: String { "\(session.id)|\(scope)|\(search)" }
+    private var query: String { "\(session.historyRevision)|\(filter)" }
 
     private var groups: [(day: Date, films: [HistoryItem])] {
-        let byDate = Dictionary(grouping: items) { row in
+        guard !session.erased, loadedFilter == filter else { return [] }
+        // Keep unaffected rows while refreshing. A sync receipt alone cannot
+        // reconstruct membership, date or completion for a newer history edit.
+        let visible = session.client.emby != nil ? items : items.filter { row in
+            session.displayed(row.film).state.versions.progress <= row.film.state.versions.progress
+        }
+        let byDate = Dictionary(grouping: visible) { row in
             row.lastPlayed.map { Calendar.current.startOfDay(for: Date(timeIntervalSince1970: $0)) } ?? .distantPast
         }
         return byDate.keys.sorted(by: >).map { ($0, byDate[$0] ?? []) }
@@ -41,7 +48,7 @@ struct WatchHistory: View {
                 }
             }
             if let failure {
-                RetryStrip(message: failure) { await load(reset: items.isEmpty) }
+                RetryStrip(message: failure) { await load(reset: !more) }
             } else if more {
                 ProgressView().frame(maxWidth: .infinity)
                     .task(id: offset) { await load(reset: false) }
@@ -54,7 +61,8 @@ struct WatchHistory: View {
         .beachBackground()
         .navigationTitle("观看历史")
         .searchable(text: $search, prompt: "片名、编号或演员")
-        .task(id: "\(filter)|\(session.historyRevision)") {
+        .task(id: query) {
+            if loadedFilter != filter { removing = nil }
             if !search.isEmpty {
                 try? await Task.sleep(for: .milliseconds(300))
                 if Task.isCancelled { return }
@@ -130,9 +138,16 @@ struct WatchHistory: View {
     }
 
     private func change(_ row: HistoryItem, complete: Bool) {
+        let owner = session
+        let original = query
         Task {
-            await session.edit(.history(complete: complete), for: row.film)
-            guard session.notice == nil, let i = items.firstIndex(where: { $0.id == row.id }) else { return }
+            guard !owner.erased, original == query, loadedFilter == filter,
+                  owner.displayed(row.film).state.versions.progress == row.film.state.versions.progress else { return }
+            await owner.edit(.history(complete: complete), for: row.film)
+            // A sync (including a conflict) starts an authoritative refresh.
+            // Apply the optimistic change only while the edit is still offline.
+            guard !owner.erased, original == query, owner.notice == nil,
+                  let i = items.firstIndex(where: { $0.id == row.id }) else { return }
             if complete && scope != "unfinished" {
                 items[i].completed = true
             } else {
@@ -143,27 +158,32 @@ struct WatchHistory: View {
     }
 
     private func load(reset: Bool) async {
-        guard reset || (request == nil && more) else { return }
+        guard !session.erased, !Task.isCancelled,
+              reset || (request == nil && more && loadedFilter == filter) else { return }
+        let owner = session
+        let original = query
         let token = UUID()
         request = token
         failure = nil
+        if reset { more = false }
         defer { if request == token { request = nil } }
         let start = reset ? 0 : offset
         let requestedFilter = filter
         // A progress save can refresh an open list while the user is browsing later pages.
         let keepCount = reset && loadedFilter == requestedFilter ? offset : 0
         do {
-            let page = try await session.client.history(search: search, scope: scope, offset: start,
-                                                        minimumCount: keepCount)
-            let rows = await session.queue.overlayHistory(page.items, scope: scope)
-            guard request == token, requestedFilter == filter, !Task.isCancelled else { return }
+            let page = try await owner.client.history(search: search, scope: scope, offset: start,
+                                                      minimumCount: keepCount)
+            guard !owner.erased, request == token, original == query, !Task.isCancelled else { return }
+            let rows = await owner.queue.overlayHistory(page.items, scope: scope)
+            guard !owner.erased, request == token, original == query, !Task.isCancelled else { return }
             var visited = Set(reset ? [] : items.map(\.id))
             items = (reset ? [] : items) + rows.filter { visited.insert($0.id).inserted }
             loadedFilter = requestedFilter
             offset = start + page.items.count
             more = page.hasMore && !page.items.isEmpty
         } catch {
-            if request == token && !Task.isCancelled { failure = readableError(error) }
+            if !owner.erased, request == token, original == query, !Task.isCancelled { failure = readableError(error) }
         }
     }
 }

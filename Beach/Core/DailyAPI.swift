@@ -218,7 +218,7 @@ extension Peach {
             try Task.checkCancellation()
             let page: HistoryPage = try await daily("history", [
                 "q": search, "scope": scope, "offset": String(offset + rows.count),
-                "limit": String(max(40, minimumCount - rows.count))
+                "limit": String(min(200, max(40, minimumCount - rows.count)))
             ])
             rows += page.items
             if page.items.isEmpty || !page.hasMore { return HistoryPage(items: rows, hasMore: false) }

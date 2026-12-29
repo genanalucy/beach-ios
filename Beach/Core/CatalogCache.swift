@@ -113,7 +113,7 @@ actor CatalogCache {
         prune(previous)
     }
 
-    func update(id: Int, state: FilmState) {
+    func update(id: Int, state: FilmState, promote: Bool = true) {
         var details = recent()
         if let index = details.firstIndex(where: { $0.id == id }) {
             details[index].state = details[index].state.merging(state)
@@ -125,11 +125,7 @@ actor CatalogCache {
         film.state = film.state.merging(state)
         if let index = home.recent.firstIndex(where: { $0.id == id }) { home.recent[index] = film }
         if let index = home.recommended.firstIndex(where: { $0.id == id }) { home.recommended[index] = film }
-        home.continuing.removeAll { $0.id == id }
-        if film.state.resume != nil {
-            home.continuing.insert(film, at: 0)
-            home.continuing = Array(home.continuing.prefix(20))
-        }
+        home.updateContinuing(film, promote: promote)
         writeHome(home)
     }
 
@@ -293,6 +289,16 @@ actor CatalogCache {
             }
         }
         usage = bytes
+    }
+}
+
+extension BeachHome {
+    mutating func updateContinuing(_ film: Film, promote: Bool) {
+        let index = continuing.firstIndex { $0.id == film.id }
+        continuing.removeAll { $0.id == film.id }
+        guard film.state.resume != nil else { return }
+        continuing.insert(film, at: promote ? 0 : index ?? continuing.count)
+        continuing = Array(continuing.prefix(20))
     }
 }
 
