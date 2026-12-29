@@ -90,8 +90,10 @@ extension EmbyStore {
                 following:local.personal.follows.count, downloads:0))
         case "history":
             let scope = p["scope"] ?? "all"
+            let terms = EmbySearchTerms(q)
             let rows = viewed().filter { f in
-                matches(f,q) && (scope == "completed" ? watched(f) : (scope == "unfinished" ? f.state.resume != nil : true))
+                (terms.isEmpty || terms.matches(searchText[f.id] ?? searchable(f))) &&
+                    (scope == "completed" ? watched(f) : (scope == "unfinished" ? f.state.resume != nil : true))
             }
             let fmt = ISO8601DateFormatter()
             let dates = ISO8601DateFormatter()

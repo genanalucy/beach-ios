@@ -647,7 +647,9 @@ actor EmbyStore {
         extras.removeAll()
         details.removeAll()
         sortCards()
-        for id in ordered { project(id) }
+        // Group once for a full rebuild, preserving edit order within each item.
+        let edits = Dictionary(grouping: local.pending, by: \.item)
+        for id in ordered { project(id, edits: edits) }
         indexRevision += 1
     }
 
@@ -664,7 +666,7 @@ actor EmbyStore {
     }
     var itemGroups: [String: Int] = [:]
 
-    func project(_ id: Int) {
+    func project(_ id: Int, edits: [String: [SourceEdit]]? = nil) {
         ranking = nil
         guard let rows = groups[id], !rows.isEmpty else { return }
         let pref = local.personal.films[id] ?? EmbyPreference()
@@ -698,7 +700,8 @@ actor EmbyStore {
             let mid = row.movie.id
             itemGroups[mid] = id
             var user = row.movie.user
-            for edit in local.pending where edit.item == mid { edit.apply(to: &user) }
+            let pending = edits.map { $0[mid] ?? [] } ?? local.pending
+            for edit in pending where edit.item == mid { edit.apply(to: &user) }
             var state = FilmState()
             state.favorite = user.favorite
             state.feedback = pref.disliked ? "dislike" : (user.played ? "seen" : "")

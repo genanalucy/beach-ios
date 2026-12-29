@@ -1,5 +1,21 @@
 import Foundation
 
+struct EmbySearchTerms {
+    private let terms: [String]
+
+    init(_ query: String) {
+        var seen = Set<String>()
+        terms = query.lowercased().split(whereSeparator: \.isWhitespace)
+            .map(String.init).filter { seen.insert($0).inserted }
+    }
+
+    var isEmpty: Bool { terms.isEmpty }
+
+    func matches(_ text: String) -> Bool {
+        terms.allSatisfy { text.contains($0) }
+    }
+}
+
 extension EmbyStore {
     var all: [Film] { ordered.compactMap { cards[$0] } }
 
@@ -18,12 +34,26 @@ extension EmbyStore {
     }
 
     func searchable(_ f: Film) -> String {
-        ([f.title, f.code, f.originalTitle, f.studio, f.series].compactMap { $0 } +
-            f.performers + f.tags).joined(separator: "\n").lowercased()
+        let rows = groups[f.id] ?? []
+        if rows.count > 1 { return searchable(f.id, rows: rows) }
+        var fields = [f.title, f.code, f.originalTitle, f.series].compactMap { $0 }
+        fields += rows.first?.movie.studios.map(\.name) ?? []
+        return (fields + f.performers + f.tags).joined(separator: "\n").lowercased()
     }
 
-    func matches(_ f: Film, _ q: String) -> Bool {
-        q.isEmpty || (searchText[f.id] ?? searchable(f)).contains(q.lowercased())
+    private func searchable(_ id: Int, rows: [IndexedMovie]) -> String {
+        let pref = local.personal.films[id]
+        var fields = [String]()
+        // Two libraries can receive metadata updates for the same item at different times.
+        for row in rows {
+            let movie = row.movie
+            fields += [pref?.title ?? movie.name, pref?.code ?? Self.code(movie),
+                       movie.originalTitle, movie.series].compactMap { $0 }
+            fields += movie.studios.map(\.name)
+            fields += movie.actors.map(\.name)
+            fields += pref?.tags ?? (movie.genres + movie.tags)
+        }
+        return fields.joined(separator: "\n").lowercased()
     }
 
     func watched(_ f: Film) -> Bool {
@@ -108,19 +138,31 @@ extension EmbyStore {
         let members = Set(list?.assetIDs ?? [])
         let rating = Int(params["rating"] ?? "") ?? 0
         let selected = params.filter { !$0.value.isEmpty }
-        let query = (params["q"] ?? "").lowercased()
+        let query = EmbySearchTerms(params["q"] ?? "")
         let window = Int(params["added_days"] ?? "").flatMap { AddedWindow(days: $0, now: now) }
-        let candidates = query.isEmpty ? ordered : ordered.filter { searchText[$0]?.contains(query) == true }
+        let candidates = query.isEmpty ? ordered : ordered.filter { query.matches(searchText[$0] ?? "") }
         return candidates.compactMap { cards[$0] }.filter { f in
             if f.state.rating < rating { return false }
             if selected["playlist_id"] != nil && !members.contains(f.id) { return false }
-            if selected["library"] != nil || window != nil {
-                guard let rows = groups[f.id], rows.contains(where: { row in
+            if selected["library"] != nil || window != nil || selected["studio"] != nil {
+                guard let rows = groups[f.id] else { return false }
+                func inScope(_ row: IndexedMovie) -> Bool {
                     if let library = selected["library"], row.library.id != library { return false }
                     return window?.contains(row.movie.created) ?? true
-                }) else { return false }
+                }
+                if selected["studio"] == nil && (query.isEmpty || rows.count == 1) {
+                    if !rows.contains(where: inScope) { return false }
+                } else {
+                    let matching = rows.filter(inScope)
+                    guard !matching.isEmpty else { return false }
+                    if let studio = selected["studio"],
+                       !matching.contains(where: { $0.movie.studios.contains { $0.name == studio } }) { return false }
+                    // Recheck terms when the card also contains versions outside the requested scope.
+                    if !query.isEmpty && matching.count != rows.count &&
+                        !query.matches(searchable(f.id, rows: matching)) { return false }
+                }
             }
-            for field in ["actor","studio","series","tag","tag2"] {
+            for field in ["actor","series","tag","tag2"] {
                 if let target = selected[field], !values(f,kind:field == "tag2" ? "tag" : field).contains(target) { return false }
             }
             for state in [params["scope"],params["state"]].compactMap({ $0 }) {
