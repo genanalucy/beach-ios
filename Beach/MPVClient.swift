@@ -93,6 +93,11 @@ public final class MPVClient: @unchecked Sendable {
         queue.async { [self] in pendingSeek = max(0, seconds) }
     }
 
+    /// Only withdraw a seek that the poller has not sent to libmpv yet.
+    public func cancelPendingSeek() {
+        queue.async { [self] in pendingSeek = nil }
+    }
+
     public func shutdown(completion: @escaping @Sendable () -> Void = {}) {
         queue.async { [self] in
             poll?.cancel()

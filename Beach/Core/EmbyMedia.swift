@@ -60,15 +60,12 @@ extension EmbyStore {
     func detailMovie(_ item: String, refresh: Bool = false) async throws -> EmbyMovie {
         if !refresh, let value = details[item] { return value }
         let movie = try await api.movie(id:item)
-        guard let id = itemGroups[item], let index = groups[id]?.firstIndex(where:{ $0.movie.id == item }) else {
+        guard itemGroups[item] != nil else {
             throw BeachError("影片不在当前选库范围内")
         }
         if details.count >= 200, let key = details.keys.first { details.removeValue(forKey:key) }
         details[item] = movie
-        groups[id]?[index].movie.user = movie.user
-        saveIndexUser(item)
-        groups[id]?[index].movie.includeSources(movie.sources)
-        project(id)
+        commit(movie.user, item: item, sources: movie.sources)
         return movie
     }
 

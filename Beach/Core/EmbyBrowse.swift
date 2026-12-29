@@ -189,6 +189,12 @@ extension EmbyStore {
                 guard let b = right.releaseDate else { return true }
                 return ascending ? a < b : a > b
             }
+        } else if sort == "plays" {
+            // Resolve pending history edits once, before comparing films.
+            let cleared = pendingHistoryClears
+            let counts = rows.map { plays($0.id, excluding: cleared) }
+            let order = rows.indices.sorted { ascending ? counts[$0] < counts[$1] : counts[$0] > counts[$1] }
+            rows = order.map { rows[$0] }
         } else {
             rows.sort { left,right in
                 let a = ascending ? right : left
@@ -198,7 +204,6 @@ extension EmbyStore {
                 case "played": return last(a.id) > last(b.id)
                 case "rating": return a.state.rating > b.state.rating
                 case "dur": return (a.duration ?? 0) > (b.duration ?? 0)
-                case "plays": return plays(a.id) > plays(b.id)
                 case "size": return size(a.id) > size(b.id)
                 default: return beachID("\(seed):\(a.id)") > beachID("\(seed):\(b.id)")
                 }
@@ -207,7 +212,25 @@ extension EmbyStore {
         return LibraryPage(items: Array(rows.dropFirst(offset).prefix(limit)), hasMore: rows.count > offset+limit)
     }
 
-    func plays(_ id: Int) -> Int { groups[id]?.reduce(0) { $0 + $1.movie.user.playCount } ?? 0 }
+    private var pendingHistoryClears: Set<String> {
+        Set(local.pending.lazy.filter { $0.field == "history" && !$0.target.played }.map(\.item))
+    }
+
+    func plays(_ id: Int, excluding cleared: Set<String>? = nil) -> Int {
+        guard let rows = groups[id] else { return 0 }
+        let ignored = cleared ?? pendingHistoryClears
+        if rows.count == 1 {
+            let movie = rows[0].movie
+            return ignored.contains(movie.id) ? 0 : movie.user.playCount
+        }
+        var counted = Set<String>()
+        var total = 0
+        for row in rows where !ignored.contains(row.movie.id) && counted.insert(row.movie.id).inserted {
+            total += row.movie.user.playCount
+        }
+        return total
+    }
+
     func size(_ id: Int) -> Double {
         guard let movie = groups[id]?.first?.movie else { return 0 }
         return Double(movie.size ?? 0)

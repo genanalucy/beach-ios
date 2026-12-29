@@ -73,12 +73,18 @@ extension EmbyStore {
         return cards[id] ?? film
     }
 
-    func commit(_ user: EmbyUserData, item: String) {
-        guard let id = itemGroups[item] else { return }
-        if let index = groups[id]?.firstIndex(where: { $0.movie.id == item }) {
-            groups[id]?[index].movie.user = user
-            saveIndexUser(item)
-            details[item]?.user = user
+    func commit(_ user: EmbyUserData, item: String, sources: [EmbySource] = []) {
+        guard let id = itemGroups[item], var rows = groups[id] else { return }
+        // The index has one row per library, but Emby stores user data per item.
+        for index in rows.indices where rows[index].movie.id == item {
+            rows[index].movie.user = user
+        }
+        groups[id] = rows
+        saveIndexUser(item)
+        details[item]?.user = user
+        // Keep additional detail sources in memory only.
+        if !sources.isEmpty, let index = rows.firstIndex(where: { $0.movie.id == item }) {
+            groups[id]?[index].movie.includeSources(sources)
         }
         project(id)
     }
@@ -134,7 +140,11 @@ extension SourceEdit {
         switch field {
         case "favorite": value.favorite = target.favorite
         case "played": value.played = target.played
-        case "history": value.played = target.played; value.position = 0; value.lastPlayed = target.lastPlayed
+        case "history":
+            value.played = target.played
+            value.position = 0
+            value.lastPlayed = target.lastPlayed
+            if !target.played { value.playCount = 0 }
         default: value.position = target.position; value.lastPlayed = target.lastPlayed
         }
     }

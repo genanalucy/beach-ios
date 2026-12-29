@@ -86,10 +86,10 @@ actor VideoFeed {
         if let existing = pending[offset] {
             do { return try await existing.value }
             catch {
-                // A demand read may have joined a Wi-Fi-only request as the
-                // connection changed. Retry it with normal playback permissions.
+                // Playback may use cellular after a Wi-Fi warmup fails, but
+                // an independent preview must retain its own network policy.
                 guard !speculative, !closed, !Task.isCancelled else { throw error }
-                return try await load(offset, wifiOnly: false)
+                return try await load(offset, wifiOnly: wifiOnly)
             }
         }
         let task = Task(priority: speculative ? .utility : .userInitiated) {

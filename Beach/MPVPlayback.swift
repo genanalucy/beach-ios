@@ -111,6 +111,8 @@ final class MPVPlayback {
         client.seek(min(duration, max(target, 0)))
     }
 
+    func cancelPendingSeek() { client.cancelPendingSeek() }
+
     func selectAudio(_ id: Int32) { client.set("aid", String(id)) }
 
     func subtitles(id: Int32?, delay: Int) {

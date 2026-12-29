@@ -1741,13 +1741,13 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     private func cancelQueuedSeek() {
+        player.mpv?.cancelPendingSeek()
         queuedSeek?.cancel()
         queuedSeek = nil
     }
 
     func seek(_ seconds: Double, manual: Bool = true, precise: Bool = false) {
         guard progress != nil, !ended, !failed, seekable, seconds.isFinite, duration.isFinite, duration > 0 else { return }
-        cancelQueuedSeek()
         watch.interrupt(seek: manual)
         position = min(duration, max(0, seconds))
         resetBuffer()
@@ -1756,6 +1756,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         resume = 0
         if let mpv = player.mpv { mpv.seek(position); return }
         guard let player = player.vlc else { return }
+        cancelQueuedSeek()
         let exact = precise || UserDefaults.standard.bool(forKey: "beach.play.precise")
         // Only the libVLC seek runs off-main. Supersede any unstarted seek,
         // and never look up a different player after a source transfer.
