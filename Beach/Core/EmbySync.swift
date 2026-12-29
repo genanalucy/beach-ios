@@ -326,6 +326,7 @@ extension EmbyStore {
 
     func updateItem(_ user: EmbyUserData, item: String, sources: [EmbySource] = []) {
         guard let id = itemGroups[item], var rows = groups[id] else { return }
+        rememberClear(user, item: item)
         observePlayback(user, item: item)
         // The index has one row per library, but Emby stores user data per item.
         for index in rows.indices where rows[index].movie.id == item {
@@ -355,20 +356,26 @@ extension EmbyStore {
     }
 
     func hasOlderPlaybackDate(_ user: EmbyUserData, than current: EmbyUserData) -> Bool {
-        guard let incoming = user.historyDate, let saved = current.historyDate else { return false }
-        // Validate calendar dates separately so comparing Emby ticks never rounds through Date.
-        func valid(_ stamp: String) -> Bool {
-            // Match Android's nanosecond limit and reject malformed offsets such as +03:87.
-            let suffix = #"^(?:\.[0-9]{1,9})?(?:Z|[+-](?:(?:0[0-9]|1[0-7]):[0-5][0-9]|18:00))\z"#
-            guard stamp.dropFirst(19).range(of: suffix, options: .regularExpression) != nil else { return false }
-            let seconds = String(stamp.prefix(19)) + "Z"
-            guard let date = try? Date(seconds, strategy: .iso8601) else { return false }
-            return date.formatted(.iso8601) == seconds
-        }
+        guard let date = current.historyDate else { return false }
+        return hasOlderPlaybackDate(user, than: date)
+    }
+
+    // Validate calendar dates separately so comparing Emby ticks never rounds through Date.
+    func validPlaybackDate(_ stamp: String) -> Bool {
+        // Match Android's nanosecond limit and reject malformed offsets such as +03:87.
+        let suffix = #"^(?:\.[0-9]{1,9})?(?:Z|[+-](?:(?:0[0-9]|1[0-7]):[0-5][0-9]|18:00))\z"#
+        guard stamp.dropFirst(19).range(of: suffix, options: .regularExpression) != nil else { return false }
+        let seconds = String(stamp.prefix(19)) + "Z"
+        guard let date = try? Date(seconds, strategy: .iso8601) else { return false }
+        return date.formatted(.iso8601) == seconds
+    }
+
+    func hasOlderPlaybackDate(_ user: EmbyUserData, than saved: String) -> Bool {
+        guard let incoming = user.historyDate else { return false }
         let incomingOrder = playbackOrder(incoming)
         let savedOrder = playbackOrder(saved)
         return incomingOrder < savedOrder && !incomingOrder.hasPrefix("!") && !savedOrder.hasPrefix("!") &&
-            valid(incoming) && valid(saved)
+            validPlaybackDate(incoming) && validPlaybackDate(saved)
     }
 
     func flush() async throws -> Int {
