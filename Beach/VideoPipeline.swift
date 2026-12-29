@@ -36,6 +36,8 @@ actor VideoPipeline {
     private var prepared: Preparation?
     private var expiry: Task<Void, Never>?
     private var generation = UUID()
+    private var invalidated = false
+    private var warming = UUID()
     private var playing: [WeakPlayback] = []
     private var previews: [WeakPlayback] = []
     private var previewGeneration = UUID()
@@ -67,7 +69,7 @@ actor VideoPipeline {
     }
 
     func allowsLink(_ library: String?) -> Bool {
-        prefs.allowsLink(libraryID: library, cellular: metered)
+        !invalidated && prefs.allowsLink(libraryID: library, cellular: metered)
     }
 
     private func prepare(url: URL, source: String, film: Film, wifiOnly: Bool,
@@ -89,12 +91,16 @@ actor VideoPipeline {
     func warm(url: URL, film: Film) async {
         let library = film.selectedSource?.libraryID
         let cellular = metered
-        guard !Task.isCancelled, network.currentPath.status == .satisfied, !network.currentPath.isConstrained,
-              prefs.allowsDetail(libraryID: library, cellular: cellular),
-              await VideoDisk.shared.canPrefetch() else { return }
-        let token = generation
+        guard !invalidated, !Task.isCancelled, network.currentPath.status == .satisfied,
+              !network.currentPath.isConstrained, prefs.allowsDetail(libraryID: library, cellular: cellular) else { return }
+        // A tap on Play or another detail can supersede this request during the disk check.
+        warming = UUID()
+        let token = warming
+        guard await VideoDisk.shared.canPrefetch(), token == warming, !Task.isCancelled else { return }
         await discard()
-        guard !Task.isCancelled, token == generation else { return }
+        guard !Task.isCancelled, token == warming, network.currentPath.status == .satisfied,
+              !network.currentPath.isConstrained, cellular == metered,
+              prefs.allowsDetail(libraryID: library, cellular: cellular) else { return }
         let item = prepare(url: url, source: identity(film, direct: true), film: film, wifiOnly: !cellular)
         prepared = item
         expiry = Task { [weak self] in
@@ -119,10 +125,12 @@ actor VideoPipeline {
     }
 
     func open(url: URL, film: Film, direct: Bool) async -> VideoPlayback? {
+        guard !invalidated, !Task.isCancelled else { return nil }
+        warming = UUID()
         let token = generation
         // Keep Emby range reads independent of disk caching and never prefetch them.
         let relay = !direct && film.selectedSource != nil
-        guard !Task.isCancelled, relay || (prefs.enabled && (!metered || prefs.cellularBytes > 0)),
+        guard relay || (prefs.enabled && (!metered || prefs.cellularBytes > 0)),
               !["m3u8", "mpd"].contains(url.pathExtension.lowercased()) else {
             await discard()
             return nil
@@ -136,6 +144,7 @@ actor VideoPipeline {
             expiry = nil
         } else {
             await discard()
+            guard token == generation, !Task.isCancelled else { return nil }
             item = prepare(url: url, source: source, film: film, wifiOnly: false,
                            disk: relay ? nil : .shared)
         }
@@ -160,6 +169,7 @@ actor VideoPipeline {
 
     /// Independent lifetime from the floating player. Only demand reads, never sequential prefetch.
     func openPreview(url: URL, film: Film) async throws -> VideoPlayback? {
+        guard !invalidated, !Task.isCancelled else { throw CancellationError() }
         let settings = prefs
         let library = film.selectedSource?.libraryID
         let path = network.currentPath
@@ -199,6 +209,7 @@ actor VideoPipeline {
     }
 
     func didDisplay(filmID: Int, stream: VideoPlayback?) async throws {
+        guard !invalidated else { throw CancellationError() }
         try Task.checkCancellation()
         let key = stream?.feed.key
         do {
@@ -225,7 +236,14 @@ actor VideoPipeline {
                                         wifiOnly: !cellular, save: settings.enabled && bytes > 0)
     }
 
+    func invalidate() async {
+        invalidated = true
+        network.cancel()
+        await cancel()
+    }
+
     func cancel(includePreviews: Bool = true) async {
+        warming = UUID()
         generation = UUID()
         var streams = playing.compactMap(\.value)
         playing.removeAll()

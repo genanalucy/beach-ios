@@ -287,20 +287,20 @@ final class BeachSession {
 
     func disconnect() async {
         await client.emby?.invalidate()
+        await links.invalidate()
         await viewing.invalidate()
         await queue.invalidate()
         await cache.invalidate()
-        await links.clear()
-        await videos.cancel()
+        await videos.invalidate()
     }
 
     func erase() async {
         retire()
+        await links.invalidate()
+        await videos.invalidate()
         await viewing.invalidate()
-        await videos.cancel()
         try? await VideoDisk.shared.clear(namespace: videoNamespace)
         UserDefaults.standard.removeObject(forKey: VideoPreferences.librariesKey(namespace: videoNamespace))
-        await links.clear()
         await queue.clear()
         await cache.clear()
     }

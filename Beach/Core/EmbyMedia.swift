@@ -41,19 +41,37 @@ extension EmbyStore {
         return url
     }
 
-    func openStream(_ source: BeachSource, route: EmbyRoute, warmed: URL? = nil) async throws -> EmbyStream {
-        guard row(for: source) != nil else { throw BeachError("片源不在当前选库范围内") }
+    func openStream(_ source: BeachSource, route: EmbyRoute, links: PlaybackLinks? = nil) async throws -> EmbyStream {
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        guard let filmID = itemGroups[source.itemID], row(for: source) != nil else {
+            throw BeachError("片源不在当前选库范围内")
+        }
         if route != .direct {
-            return try await api.serverStream(id: source.itemID, sourceID: source.mediaID, route: route)
+            let stream = try await api.serverStream(id: source.itemID, sourceID: source.mediaID, route: route)
+            guard !erased, !Task.isCancelled else { throw CancellationError() }
+            return stream
         }
         let info = try await api.playbackInfo(id: source.itemID, sourceID: source.mediaID)
-        try Task.checkCancellation()
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
         guard let selected = info.sources.first(where: { $0.id == source.mediaID }), !selected.requiresHeaders
         else { throw BeachError("该片源需要通过 Emby 播放。") }
         let url: URL
-        if let warmed { url = warmed }
-        else if let resolved = try await api.directURL(info: info, sourceID: source.mediaID) { url = resolved }
-        else { throw BeachError("Emby 未提供可用的直链，请使用自动播放。") }
+        if let warmed = try await links?.readyForPlayback(filmID, sourceID: source.id) {
+            url = warmed
+        } else {
+            do {
+                guard let resolved = try await api.directURL(info: info, sourceID: source.mediaID) else {
+                    throw BeachError("Emby 未提供可用的直链，请使用自动播放。")
+                }
+                // A redirect may have completed alongside the preload.
+                url = try await links?.readyForPlayback(filmID, sourceID: source.id, replacingPending: true) ?? resolved
+            } catch {
+                guard !erased, !Task.isCancelled, !(error is CancellationError),
+                      let warmed = await links?.warmed(filmID, sourceID: source.id) else { throw error }
+                url = warmed
+            }
+        }
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
         return EmbyStream(url: url, route: .direct, sessionID: info.sessionID)
     }
 

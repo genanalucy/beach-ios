@@ -180,9 +180,7 @@ private struct NowPlaying: View {
                 if let source = chosen, let store = client.emby {
                     let plan = EmbyPlaybackPlan(mode: mode, strm: source.strm, after: failedRoute)
                     let next = try await plan.resolve { route in
-                        let warmed = route == .direct && allowSegments
-                            ? await session.links.warmed(item.id, sourceID: source.id) : nil
-                        return try await store.openStream(source, route: route, warmed: warmed)
+                        try await store.openStream(source, route: route, links: allowSegments ? session.links : nil)
                     }
                     try Task.checkCancellation()
                     selected = next
