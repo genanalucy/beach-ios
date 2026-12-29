@@ -51,6 +51,8 @@ struct SourceEdit: Codable {
     var before: EmbyUserData
     var target: EmbyUserData
     var playback: EmbyPlaybackReport?
+    // A replaced stop may have reached Emby even when we lost its response.
+    var previousStop: EmbyUserData?
     var nonce = UUID()
 }
 
@@ -126,6 +128,7 @@ actor EmbyStore {
     var details: [String: EmbyMovie] = [:]
     var extras: [Int: (FilmExtras, String?)] = [:]
     var checkins: [String: EmbyPlaybackReport] = [:]
+    var queuedStarts: [String: (playback: EmbyPlaybackReport, position: Double, paused: Bool, confirmedStop: Bool)] = [:]
     var finishedCheckins: [String: Set<String>] = [:]
     var unconfirmedCheckins = Set<String>()
     var conflictedCheckins = Set<String>()
@@ -174,6 +177,7 @@ actor EmbyStore {
         generation += 1
         erased = true
         checkins.removeAll()
+        queuedStarts.removeAll()
         finishedCheckins.removeAll()
         unconfirmedCheckins.removeAll()
         conflictedCheckins.removeAll()

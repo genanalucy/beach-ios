@@ -179,7 +179,12 @@ final class BeachSession {
                 if let source = startingSource, case .progress(let position, let duration, _, _, _) = change {
                     await store.begin(source, position: position, paused: position >= duration, playbackReport: playbackReport)
                 }
-                await synchronize()
+                if case .progress = change, let source = current.selectedSource, await store.isWaitingForStop(source) {
+                    // A slow stop must not hold later samples or an immediate exit in NowPlaying's queue.
+                    Task { await synchronize() }
+                } else {
+                    await synchronize()
+                }
                 return
             }
             let edited = try await queue.enqueue(change, for: displayed(film))
@@ -367,8 +372,13 @@ final class BeachSession {
     func stopSource(_ source: BeachSource, for film: Film, position: Double,
                     playbackReport: EmbyPlaybackReport? = nil) async {
         guard !erased, let store = client.emby else { return }
-        if await store.end(source, position: position, playbackReport: playbackReport) {
-            await synchronize()
+        // NowPlaying serializes local samples. Let the next source save its first
+        // position as soon as the old stop is registered, even on a slow network.
+        guard let stop = await store.enqueueEnd(source, position: position, playbackReport: playbackReport) else {
+            return
+        }
+        Task {
+            if await stop.value { await synchronize() }
         }
     }
 }
