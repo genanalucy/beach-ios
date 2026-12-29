@@ -32,12 +32,15 @@ extension Color {
 private struct RootView: View {
     @AppStorage("beach.connection.revision") private var connectionRevision = ""
     @State private var session: BeachSession?
+    @State private var switching = false
     @State private var initialized = false
     @State private var error: String?
 
     var body: some View {
         Group {
-            if let session {
+            if switching {
+                ProgressView()
+            } else if let session {
                 Library(session: session)
                     .environment(session)
                     .id(session.id)
@@ -58,16 +61,22 @@ private struct RootView: View {
     }
 
     private func load() {
+        guard !switching else { return }
+        guard let previous = session else { openCurrentAccount(); return }
+        switching = true
+        previous.retire()
+        session = nil
+        Task {
+            await previous.disconnect()
+            // Re-read after teardown so rapid switches open only the latest account.
+            openCurrentAccount()
+            switching = false
+        }
+    }
+
+    private func openCurrentAccount() {
         do {
             let active = try Keychain.accounts().current
-            let previous = session
-            previous?.playing = nil
-            if let previous {
-                Task {
-                    await previous.links.clear()
-                    await previous.videos.cancel()
-                }
-            }
             session = active.map { account in
                 let store = EmbyStore(account: account, helper: nil)
                 return BeachSession(client: Peach(emby: store), namespace: store.namespace)

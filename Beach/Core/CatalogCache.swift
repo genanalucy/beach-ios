@@ -32,6 +32,7 @@ actor CatalogCache {
     private var covers: URL { root.appendingPathComponent("covers", isDirectory: true) }
     private var pending: [String: Task<Data?, Never>] = [:]
     private var generation = 0
+    private var invalidated = false
     private var usage: Int?
     private var retained: Set<String>?
     private let detailLimit = 200
@@ -142,6 +143,7 @@ actor CatalogCache {
     }
 
     private func prune(_ previous: Set<String>) {
+        guard !invalidated else { return }
         retained = nil
         let current = artworkKeys()
         for key in previous.subtracting(current) {
@@ -204,7 +206,13 @@ actor CatalogCache {
         usage = nil
     }
 
+    func invalidate() {
+        invalidated = true
+        discardImages()
+    }
+
     func clearCache(_ kind: CacheSection.Kind? = nil) throws {
+        guard !invalidated else { throw CancellationError() }
         guard let kind else {
             discardImages()
             retained = nil
@@ -232,6 +240,7 @@ actor CatalogCache {
     }
 
     private func persist(_ data: Data, at url: URL) throws {
+        guard !invalidated else { throw CancellationError() }
         try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         #if os(iOS)
         try data.write(to: url, options: [.atomic, .completeFileProtection])
@@ -241,7 +250,7 @@ actor CatalogCache {
     }
 
     func image(_ film: Film, landscape: Bool = false, load: @escaping () async -> Data?) async -> Data? {
-        guard let key = landscape ? film.landscapeID : film.artworkID, !Task.isCancelled else { return nil }
+        guard !invalidated, let key = landscape ? film.landscapeID : film.artworkID, !Task.isCancelled else { return nil }
         let path = covers.appendingPathComponent(key)
         if let data = try? Data(contentsOf: path), !data.isEmpty {
             try? files.setAttributes([.modificationDate: Date()], ofItemAtPath: path.path)

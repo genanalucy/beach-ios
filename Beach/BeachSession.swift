@@ -161,10 +161,12 @@ final class BeachSession {
 
     func edit(_ change: DailyEdit, for film: Film, startingSource: BeachSource? = nil,
               playbackReport: EmbyPlaybackReport? = nil) async {
+        guard !erased else { return }
         do {
             if let store = client.emby {
                 let current = displayed(film)
                 let edited = try await store.apply(change, film: current, playbackReport: playbackReport)
+                guard !erased else { return }
                 corrections[film.id] = nil
                 selections[film.id] = edited
                 if change.field == "progress" { updateContinuing(edited) }
@@ -215,9 +217,16 @@ final class BeachSession {
                     let before = await store.pendingCount
                     let count = try await store.flush()
                     conflicts += count
-                    if count > 0 { selections.removeAll(); await replaceHome() }
                     if before > 0 { syncError = nil }
                 } catch { syncError = readableError(error) }
+                let changed = await store.takeReconciledFilms()
+                if !erased, !changed.isEmpty {
+                    for film in changed {
+                        corrections[film.id] = nil
+                        selections[film.id] = film
+                    }
+                    await replaceHome()
+                }
                 pending += await store.pendingCount
                 if await queue.count == 0 { continue }
             }
@@ -267,10 +276,24 @@ final class BeachSession {
         try await refreshFollows()
     }
 
-    func erase() async {
+    func retire() {
         erased = true
-        await viewing.invalidate()
         indexing?.cancel()
+        playing = nil
+    }
+
+    func disconnect() async {
+        await client.emby?.invalidate()
+        await viewing.invalidate()
+        await queue.invalidate()
+        await cache.invalidate()
+        await links.clear()
+        await videos.cancel()
+    }
+
+    func erase() async {
+        retire()
+        await viewing.invalidate()
         await videos.cancel()
         try? await VideoDisk.shared.clear(namespace: videoNamespace)
         UserDefaults.standard.removeObject(forKey: VideoPreferences.librariesKey(namespace: videoNamespace))
@@ -332,7 +355,7 @@ final class BeachSession {
     }
 
     func setSource(_ source: BeachSource, for film: Film) async {
-        guard let store = client.emby else { return }
+        guard !erased, let store = client.emby else { return }
         if var item = try? await store.choose(source,id:film.id) {
             item.sourceKey = source.id
             item.state = item.sourceStates?[source.id] ?? item.state
@@ -343,6 +366,9 @@ final class BeachSession {
 
     func stopSource(_ source: BeachSource, for film: Film, position: Double,
                     playbackReport: EmbyPlaybackReport? = nil) async {
-        await client.emby?.end(source,position:position,playbackReport:playbackReport)
+        guard !erased, let store = client.emby else { return }
+        if await store.end(source, position: position, playbackReport: playbackReport) {
+            await synchronize()
+        }
     }
 }

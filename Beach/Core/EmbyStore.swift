@@ -109,6 +109,9 @@ actor EmbyStore {
     var details: [String: EmbyMovie] = [:]
     var extras: [Int: (FilmExtras, String?)] = [:]
     var checkins: [String: EmbyPlaybackReport] = [:]
+    var unconfirmedCheckins = Set<String>()
+    var conflictedCheckins = Set<String>()
+    var reconciledFilmIDs = Set<Int>()
     var progressReport: (playback: EmbyPlaybackReport, task: Task<Void, Error>)?
     var stopping: [UUID: Task<Void, Error>] = [:]
     var searchText: [Int: String] = [:]
@@ -147,9 +150,19 @@ actor EmbyStore {
         try save(local, "account.json")
     }
 
-    func purge() async {
+    // Retire this login before another store can reopen the same account files.
+    func invalidate() {
         generation += 1
         erased = true
+        checkins.removeAll()
+        unconfirmedCheckins.removeAll()
+        conflictedCheckins.removeAll()
+        progressReport?.task.cancel()
+        for task in stopping.values { task.cancel() }
+    }
+
+    func purge() async {
+        invalidate()
         try? FileManager.default.removeItem(at: root)
         local = EmbyLocal()
         rebuild([])
@@ -181,6 +194,7 @@ actor EmbyStore {
     }
 
     func clearIndexCache() throws {
+        guard !erased else { throw CancellationError() }
         // Invalidate in-flight fetches. Keep the active view usable until the next refresh.
         generation += 1
         lastIndex = nil

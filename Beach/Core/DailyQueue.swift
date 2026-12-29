@@ -100,6 +100,7 @@ actor DailyQueue {
     private var unreadable: Bool
     private var active: Task<Report, Error>?
     private var generation = 0
+    private var invalidated = false
     private var listRevision = 0
     var count: Int { records.changes.count + records.listChanges.count }
 
@@ -120,6 +121,7 @@ actor DailyQueue {
     }
 
     private func persist(_ next: Records) throws {
+        guard !invalidated else { throw CancellationError() }
         guard !unreadable else { throw BeachError("无法读取本机待同步记录，已保留原文件。") }
         do {
             let data = try JSONEncoder().encode(next)
@@ -135,10 +137,20 @@ actor DailyQueue {
         }
     }
 
-    func clear() {
+    private func cancelSync() {
         generation += 1
         active?.cancel()
         active = nil
+    }
+
+    func invalidate() {
+        invalidated = true
+        cancelSync()
+    }
+
+    func clear() {
+        guard !invalidated else { return }
+        cancelSync()
         records = Records()
         unreadable = false
         try? FileManager.default.removeItem(at: file)
@@ -237,6 +249,7 @@ actor DailyQueue {
     }
 
     func refreshPlaylists(using client: Peach) async throws -> [BeachPlaylist] {
+        guard !invalidated else { throw CancellationError() }
         let epoch = generation
         let revision = listRevision
         let fresh = try await client.playlists()
@@ -282,6 +295,7 @@ actor DailyQueue {
     }
 
     func sync(using client: Peach) async throws -> Report {
+        guard !invalidated else { throw CancellationError() }
         if let active { return try await active.value }
         let epoch = generation
         let task = Task { try await self.drain(using: client, epoch: epoch) }
