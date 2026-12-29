@@ -342,12 +342,8 @@ extension EmbyStore {
     }
 
     private func favoriteRead(_ user: EmbyUserData, item: String, current: EmbyUserData,
-                              beforeWrite: EmbyUserData?) -> EmbyUserData {
+                              echo: Bool) -> EmbyUserData {
         // A favorite read can echo the position before our last stop.
-        let echo = beforeWrite.map {
-            user.hasHistory && user.matchesStop($0) && user.playCountMissing != true &&
-                $0.playCountMissing != true && user.playCount == $0.playCount
-        } ?? false
         if (user.lastPlayed ?? "").isEmpty,
            echo || (!user.played && user.playCountMissing == true && user.position < current.position) {
             var saved = current
@@ -416,8 +412,6 @@ extension EmbyStore {
                 continue
             }
             let initial = indexedUser(change.item)
-            // Only the next check may echo this item's previous playback write.
-            let beforeWrite = beforeWrites.removeValue(forKey: change.item)
             var remote = change.before
             let verify = !live || (unconfirmedCheckins.contains(key) && queuedStarts[key]?.confirmedStop != true)
             if verify {
@@ -433,6 +427,14 @@ extension EmbyStore {
                 }
             }
             guard !erased else { throw CancellationError() }
+            // A favorite reversal can read the same pre-write state twice.
+            // Any different read or playback edit ends that protection.
+            let echo = beforeWrites[change.item].map {
+                change.field == "favorite" && (remote.lastPlayed ?? "").isEmpty && remote.hasHistory &&
+                    remote.matchesStop($0) && remote.playCountMissing != true &&
+                    $0.playCountMissing != true && remote.playCount == $0.playCount
+            } ?? false
+            if !echo { beforeWrites[change.item] = nil }
             guard local.pending.first(where: { $0.item == change.item && eligible($0) })?.nonce == change.nonce else { continue }
             if live && checkins[key] != playback { continue }
             // A catalog or detail refresh can finish during this GET. Recheck
@@ -443,7 +445,7 @@ extension EmbyStore {
                     let changes = UserChanges(current, replacing: initial, field: nil)
                     if change.field == "favorite" ? changes.favorite : changes.playback { continue }
                 } else if change.field == "favorite" {
-                    remote = favoriteRead(remote, item: change.item, current: current, beforeWrite: beforeWrite)
+                    remote = favoriteRead(remote, item: change.item, current: current, echo: echo)
                 }
             }
             let collision: Bool
