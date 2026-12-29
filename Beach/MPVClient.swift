@@ -18,6 +18,8 @@ public final class MPVClient: @unchecked Sendable {
         public var frames: Int32 = 0
         public var codec: String?, hardware: String?, bitrate: Int?
         public var audioOutput: String?
+        public var pausedForCache = false
+        public var audioProgressGapMS = 0
         public var audio: [Track] = [], subtitles: [Track] = []
         public var aid: Int32 = -1, sid: Int32 = -1
     }
@@ -35,6 +37,7 @@ public final class MPVClient: @unchecked Sendable {
     private var lastTraffic = ProcessInfo.processInfo.systemUptime
     private var pendingSeek: (seconds: Double, keyframes: Bool)?
     private var videoEnabled = true
+    private var audioGap = AudioProgressGap()
 
     public func start(url: URL, options: [String: String], window: Int64?,
                       update: @escaping @Sendable (State) -> Void) {
@@ -130,6 +133,7 @@ public final class MPVClient: @unchecked Sendable {
 
     private func readEvents() {
         guard let handle else { return }
+        state.pausedForCache = false
         var restarted = false
         while let event = mpv_wait_event(handle, 0)?.pointee, event.event_id != MPV_EVENT_NONE {
             switch event.event_id {
@@ -151,6 +155,7 @@ public final class MPVClient: @unchecked Sendable {
         }
         guard state.ready, !state.failed, !state.ended else { return }
         if let seek = pendingSeek {
+            audioGap.reset()
             pendingSeek = nil
             _ = command(["seek", String(seek.seconds), seek.keyframes ? "absolute+keyframes" : "absolute+exact"])
             return
@@ -161,6 +166,22 @@ public final class MPVClient: @unchecked Sendable {
         state.duration = number("duration")
         state.seekable = state.duration > 0 && string("seekable") == "yes"
         state.buffered = min(state.duration, state.position + number("demuxer-cache-duration"))
+        // Only inspect the audio clock when playback time has stopped moving.
+        // Neither time-pos nor the frame counter measures screen presentation.
+        if videoEnabled, state.frames > 0, !restarted, !state.ended, state.position == prior,
+           string("pause") == "no", string("seeking") == "no" {
+            let cachePause = string("paused-for-cache")
+            state.pausedForCache = cachePause == "yes"
+            if cachePause == "no", state.position > 0, state.fps >= 10, number("speed") >= 1,
+               let audio = string("audio-pts").flatMap(Double.init) {
+                let ms = audioGap.sample(audio: audio, at: ProcessInfo.processInfo.systemUptime)
+                state.audioProgressGapMS = max(state.audioProgressGapMS, ms)
+            } else {
+                audioGap.reset()
+            }
+        } else {
+            audioGap.reset()
+        }
         if videoEnabled, (restarted || state.position != prior || state.frames == 0),
            string("vo-configured") == "yes", string("seeking") != "yes",
            string("video-out-params/w") != nil, string("estimated-frame-number") != nil || restarted || state.position > 0 {
@@ -234,5 +255,26 @@ public final class MPVClient: @unchecked Sendable {
         guard let bytes, let data = bytes.data, width > 0, height > 0, width <= 16384,
               stride >= width * 4, height <= bytes.size / stride else { return nil }
         return Frame(width: width, height: height, stride: stride, pixels: Data(bytes: data, count: height * stride))
+    }
+}
+
+/// Measure consecutive, advancing audio timestamps while time-pos is unchanged.
+/// A speed change can produce negative audio timestamps and a discontinuity.
+struct AudioProgressGap {
+    private var start = 0.0
+    private var previous: (audio: Double, time: TimeInterval)?
+
+    mutating func reset() { previous = nil }
+
+    mutating func sample(audio: Double, at time: TimeInterval) -> Int {
+        guard audio.isFinite, time.isFinite else { reset(); return 0 }
+        defer { previous = (audio, time) }
+        guard let previous, time > previous.time, time - previous.time <= 0.25,
+              audio > previous.audio, audio - previous.audio <= (time - previous.time) * 5 + 0.05 else {
+            start = time
+            return 0
+        }
+        let elapsed = time - start
+        return elapsed >= 0.3 ? Int((elapsed * 1_000).rounded()) : 0
     }
 }

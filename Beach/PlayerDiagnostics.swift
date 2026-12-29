@@ -16,8 +16,15 @@ struct PlayerDiagnostics: View {
     private var status: String {
         if playback.failed { return "播放中断" }
         if playback.ended { return "播放完毕" }
-        if playback.stalled || !playback.ready { return "缓冲中" }
-        return playback.playing ? "播放中" : "已暂停"
+        if !playback.ready { return "缓冲中" }
+        if !playback.playing { return "已暂停" }
+        if let mpv = playback.player.mpv {
+            if mpv.state.pausedForCache { return "缓冲中" }
+            if playback.stalled { return "进度未更新" }
+        } else if playback.stalled {
+            return "缓冲中"
+        }
+        return "播放中"
     }
 
     private var ahead: String {
@@ -73,6 +80,9 @@ struct PlayerDiagnostics: View {
                             LabeledContent("视频帧率", value: String(format: "%.2f fps", mpv.fps))
                         }
                         LabeledContent("视频输出丢帧", value: "\(mpv.state.dropped)")
+                        if mpv.state.audioProgressGapMS > 0 {
+                            LabeledContent("音频时钟单独推进（最长）", value: "\(mpv.state.audioProgressGapMS) ms")
+                        }
                     }
                     if let bitrate = PlaybackDiagnostics.bitrate(track.bitrate) {
                         LabeledContent("视频轨码率", value: bitrate)
