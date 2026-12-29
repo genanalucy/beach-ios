@@ -13,6 +13,19 @@ struct VideoSnapshot: Equatable {
 /// VLC, the thumbnail generator and sequential prefetch share a single request
 /// per block. A seek can move the window without filling the gap it skipped.
 actor VideoFeed {
+    private final class PendingBlock {
+        struct Retry {
+            var task: Task<Data, Error>?
+            var readers = Set<UUID>()
+        }
+
+        let initial: Task<Data, Error>
+        var readers = 0
+        var retries: [Bool: Retry] = [:]
+
+        init(_ initial: Task<Data, Error>) { self.initial = initial }
+    }
+
     let total: Int64
     let mime: String
     let key: String
@@ -27,7 +40,7 @@ actor VideoFeed {
     private var firstBlock: Data?
     private var closed = false
     private var persist = true
-    private var pending: [Int64: Task<Data, Error>] = [:]
+    private var pending: [Int64: PendingBlock] = [:]
     private var aheadTask: Task<Void, Never>?
     private var aheadOffset: Int64?
     private var window: Range<Int64> = 0..<0
@@ -72,7 +85,10 @@ actor VideoFeed {
         staging.removeAll()
         firstBlock = nil
         aheadTask?.cancel()
-        for task in pending.values { task.cancel() }
+        for block in pending.values {
+            block.initial.cancel()
+            for retry in block.retries.values { retry.task?.cancel() }
+        }
         http.cancel()
     }
 
@@ -83,21 +99,43 @@ actor VideoFeed {
         }
         if offset == 0, let firstBlock { return firstBlock }
         if let data = staging[offset] { return data }
-        if let existing = pending[offset] {
-            do { return try await existing.value }
-            catch {
-                // Playback may use cellular after a Wi-Fi warmup fails, but
-                // an independent preview must retain its own network policy.
-                guard !speculative, !closed, !Task.isCancelled else { throw error }
-                return try await load(offset, wifiOnly: wifiOnly)
+        let existing = pending[offset]
+        let block = existing ?? PendingBlock(Task(priority: speculative ? .utility : .userInitiated) {
+            try await self.load(offset, wifiOnly: wifiOnly, speculative: speculative)
+        })
+        pending[offset] = block
+        block.readers += 1
+        // Register before suspending so even a fast retry is shared by all
+        // waiters for this failed request, independently per network policy.
+        let reader = existing != nil && !speculative ? UUID() : nil
+        if let reader { block.retries[wifiOnly, default: .init()].readers.insert(reader) }
+        defer {
+            if let reader { leaveRetry(reader, offset: offset, wifiOnly: wifiOnly) }
+            block.readers -= 1
+            if block.readers == 0 { pending[offset] = nil }
+        }
+        do { return try await block.initial.value }
+        catch {
+            guard let reader, !closed, !Task.isCancelled else { throw error }
+            let retry = block.retries[wifiOnly]?.task ?? Task(priority: .userInitiated) {
+                try await self.load(offset, wifiOnly: wifiOnly)
+            }
+            block.retries[wifiOnly]?.task = retry
+            return try await withTaskCancellationHandler {
+                let bytes = try await retry.value
+                try Task.checkCancellation()
+                return bytes
+            } onCancel: {
+                Task { await self.leaveRetry(reader, offset: offset, wifiOnly: wifiOnly) }
             }
         }
-        let task = Task(priority: speculative ? .utility : .userInitiated) {
-            try await self.load(offset, wifiOnly: wifiOnly, speculative: speculative)
-        }
-        pending[offset] = task
-        defer { pending[offset] = nil }
-        return try await task.value
+    }
+
+    private func leaveRetry(_ reader: UUID, offset: Int64, wifiOnly: Bool) {
+        guard let block = pending[offset],
+              block.retries[wifiOnly]?.readers.remove(reader) != nil,
+              block.retries[wifiOnly]?.readers.isEmpty == true else { return }
+        block.retries.removeValue(forKey: wifiOnly)?.task?.cancel()
     }
 
     private func load(_ offset: Int64, wifiOnly: Bool, speculative: Bool = false) async throws -> Data {
@@ -149,7 +187,7 @@ actor VideoFeed {
         let next = Self.readWindow(position: position, duration: duration, total: total, limit: limit)
         if let offset = aheadOffset, !next.contains(offset) || self.wifiOnly != wifiOnly {
             aheadTask?.cancel()
-            pending[offset]?.cancel()
+            pending[offset]?.initial.cancel()
         }
         window = next
         self.wifiOnly = wifiOnly
