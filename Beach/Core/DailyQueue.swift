@@ -39,12 +39,14 @@ enum DailyEdit: Codable, Equatable {
         case .reason(let value): state.likeReason = value
         case .feedback(let value): state.feedback = value
         case .history(let complete):
+            state.pendingPlayback = nil
             state.position = complete ? state.duration : 0
             state.leaveRatio = complete ? 1 : 0
             if !complete { state.playSeconds = 0 }
             if complete && state.feedback != "dislike" { state.feedback = "seen" }
             if !complete && state.feedback == "seen" { state.feedback = "" }
-        case .progress(let position, let duration, _, let watched, _):
+        case .progress(let position, let duration, let session, let watched, _):
+            state.pendingPlayback = session
             state.position = position
             state.duration = duration
             state.leaveRatio = duration > 0 ? position / duration : 0
@@ -99,8 +101,11 @@ actor DailyQueue {
     private var records: Records
     private var unreadable: Bool
     private var active: Task<Report, Error>?
-    // Sync can acknowledge progress while another film still delays the UI report.
+    // Keep this playback's last confirmed revision across sync batches.
     private var progressReceipts: [Int: (session: UUID, base: Int, version: Int)] = [:]
+    private var currentPlayback: UUID?
+    // An old player keeps ticking even after the UI has adopted another device's edit.
+    private var conflictedPlaybacks: [UUID: (id: Int, state: FilmState)] = [:]
     private var generation = 0
     private var invalidated = false
     private var listRevision = 0
@@ -141,6 +146,8 @@ actor DailyQueue {
 
     private func cancelSync() {
         progressReceipts.removeAll()
+        currentPlayback = nil
+        conflictedPlaybacks.removeAll()
         generation += 1
         active?.cancel()
         active = nil
@@ -210,11 +217,29 @@ actor DailyQueue {
     }
 
     @discardableResult
-    func enqueue(_ edit: DailyEdit, for film: Film) throws -> Film {
-        if case .progress(let position, let duration, _, let watched, let seeks) = edit {
+    func enqueue(_ edit: DailyEdit, for film: Film, openingVersion: Int? = nil,
+                 openingPendingPlayback: UUID? = nil) throws -> Film {
+        if case .progress(let position, let duration, let session, let watched, let seeks) = edit {
             guard position.isFinite, duration.isFinite, position >= 0, duration >= position,
                   (watched ?? 0).isFinite, (watched ?? 0) >= 0, (seeks ?? 0) >= 0 else {
                 throw BeachError("播放进度无效。")
+            }
+            currentPlayback = session
+            if let session, let receipt = progressReceipts[film.id], receipt.session == session,
+               film.state.versions.progress > receipt.version {
+                conflictedPlaybacks[session] = (film.id, film.state)
+                progressReceipts[film.id] = nil
+            }
+            if let session, let conflict = conflictedPlaybacks[session], conflict.id == film.id {
+                var current = film
+                current.state = conflict.state.merging(film.state)
+                return current
+            }
+            if let openingVersion, film.state.versions.progress > openingVersion {
+                guard let receipt = progressReceipts[film.id],
+                      receipt.session == session ||
+                      (receipt.session == openingPendingPlayback && openingVersion >= receipt.base &&
+                       film.state.versions.progress == receipt.version) else { return film }
             }
         }
         if case .rating(let value) = edit, !(0...100).contains(value) {
@@ -232,7 +257,8 @@ actor DailyQueue {
         let prior = existing.map { next.changes.remove(at: $0) }
         var version = prior?.version ?? edit.version(in: film.state)
         if prior == nil, case .progress(_, _, let session?, _, _) = edit,
-           let receipt = progressReceipts[film.id], receipt.session == session,
+           let receipt = progressReceipts[film.id],
+           receipt.session == session || receipt.session == openingPendingPlayback,
            version >= receipt.base, version < receipt.version {
             version = receipt.version
         }
@@ -305,11 +331,20 @@ actor DailyQueue {
     func sync(using client: Peach) async throws -> Report {
         guard !invalidated else { throw CancellationError() }
         if let active { return try await active.value }
-        progressReceipts.removeAll(keepingCapacity: true)
         let epoch = generation
         let task = Task { try await self.drain(using: client, epoch: epoch) }
         active = task
-        defer { if epoch == generation { active = nil } }
+        defer {
+            if epoch == generation {
+                active = nil
+                // On cold launch the player may open a restored pending card
+                // before its first tick identifies which receipt it inherited.
+                if let currentPlayback {
+                    progressReceipts = progressReceipts.filter { $0.value.session == currentPlayback }
+                }
+                conflictedPlaybacks = conflictedPlaybacks.filter { $0.key == currentPlayback }
+            }
+        }
         return try await task.value
     }
 
@@ -325,6 +360,30 @@ actor DailyQueue {
         for (id, state) in report.states { report.states[id] = overlay(state, id: id) }
         report.pending = count
         return report
+    }
+
+    private func recordProgress(_ change: Change, reply: FilmReply) {
+        let prior = progressReceipts[change.id]
+        if case .progress(_, _, let session?, _, _) = change.edit {
+            if reply.conflict {
+                conflictedPlaybacks[session] = (change.id, reply.state)
+            } else {
+                var base = change.version
+                if let prior, prior.session == session, prior.version == change.version {
+                    base = prior.base
+                }
+                progressReceipts[change.id] = (session, base, reply.state.versions.progress)
+                if prior?.session == session { return }
+            }
+        }
+        // Favorites can reveal another device's progress, and history edits
+        // or a new playback can also supersede the old player.
+        if let prior, reply.state.versions.progress > prior.version {
+            conflictedPlaybacks[prior.session] = (change.id, reply.state)
+            if progressReceipts[change.id]?.session == prior.session {
+                progressReceipts[change.id] = nil
+            }
+        }
     }
 
     private func process(using client: Peach, epoch: Int, report: inout Report) async throws {
@@ -369,16 +428,7 @@ actor DailyQueue {
                 }
             }
             try persist(next)
-            if change.edit.field == "progress" {
-                let prior = progressReceipts.removeValue(forKey: change.id)
-                if !reply.conflict, case .progress(_, _, let session?, _, _) = change.edit {
-                    var base = change.version
-                    if let prior, prior.session == session, prior.version == change.version {
-                        base = prior.base
-                    }
-                    progressReceipts[change.id] = (session, base, reply.state.versions.progress)
-                }
-            }
+            recordProgress(change, reply: reply)
             if reply.conflict { report.conflicts += 1 }
             report.states[change.id] = reply.state
             await cache?.update(id: change.id, state: reply.state)

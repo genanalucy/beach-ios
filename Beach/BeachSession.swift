@@ -333,7 +333,8 @@ final class BeachSession {
 
     func queueProgress(_ film: Film, start: BeachSource?, report: EmbyPlaybackReport?, id: UUID,
                        position: Double, duration: Double, watched: Double, seeks: Int,
-                       after previous: Task<Void, Never>?) -> Task<Void, Never> {
+                       after previous: Task<Void, Never>?, openingVersion: Int? = nil,
+                       openingPendingPlayback: UUID? = nil) -> Task<Void, Never> {
         guard !erased else { return previous ?? Task {} }
         let change = DailyEdit.progress(position: position, duration: duration, session: id,
                                         watched: watched, seeks: seeks)
@@ -343,7 +344,9 @@ final class BeachSession {
             let write = Task {
                 await prior?.value
                 do {
-                    let edited = try await queue.enqueue(change, for: displayed(film))
+                    let edited = try await queue.enqueue(change, for: displayed(film),
+                                                         openingVersion: openingVersion ?? film.state.versions.progress,
+                                                         openingPendingPlayback: openingPendingPlayback)
                     guard !erased else { return }
                     states[film.id] = edited.state
                     updateContinuing(edited)

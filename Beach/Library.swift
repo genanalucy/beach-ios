@@ -84,6 +84,8 @@ private struct NowPlaying: View {
     @State private var allowSegments = true
     @State private var attempt = UUID()
     @State private var playbackID = UUID()
+    @State private var openingProgressVersion: Int
+    @State private var openingPendingPlayback: UUID?
     @State private var url: URL?
     @State private var error: String?
     @State private var chosen: BeachSource?
@@ -95,6 +97,9 @@ private struct NowPlaying: View {
         self.session = session
         _relay = State(initialValue: VideoPreferences.startViaEmby(connected: session.client.emby != nil))
         _film = State(initialValue: film)
+        let opening = session.displayed(film).state
+        _openingProgressVersion = State(initialValue: opening.versions.progress)
+        _openingPendingPlayback = State(initialValue: opening.pendingPlayback)
         _continuation = State(initialValue: session.startingMark?.position)
         _chosen = State(initialValue: film.selectedSource)
         _choose = State(initialValue: film.playbackSources.count > 1 && BeachSource.shouldAsk && film.explicitSource != true)
@@ -255,7 +260,11 @@ private struct NowPlaying: View {
         allowSegments = true
         // A route gets its own Emby report, but only an explicit restart
         // or a new player starts a separate viewing.
-        if restart { playbackID = UUID() }
+        if restart {
+            playbackID = UUID()
+            openingProgressVersion = item.state.versions.progress
+            openingPendingPlayback = item.state.pendingPlayback
+        }
         mode = preference
         selected = stream
         failedRoute = nil
@@ -289,6 +298,7 @@ private struct NowPlaying: View {
         }
         checkIn = session.queueProgress(snapshot, start: start, report: activeReport, id: id,
                                         position: position, duration: duration, watched: watched,
-                                        seeks: seeks, after: checkIn)
+                                        seeks: seeks, after: checkIn, openingVersion: openingProgressVersion,
+                                        openingPendingPlayback: openingPendingPlayback)
     }
 }

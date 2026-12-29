@@ -20,6 +20,11 @@ struct FilmState: Codable, Equatable {
     var feedback = ""
     var playSeconds: Double = 0
     var leaveRatio: Double = 0
+    // Only the live queue can vouch for a pending sample. Never cache this marker.
+    var pendingPlayback: UUID?
+    enum CodingKeys: String, CodingKey {
+        case favorite, rating, later, position, duration, versions, likeReason, feedback, playSeconds, leaveRatio
+    }
     var realRatio: Double { duration > 0 ? playSeconds / duration : 0 }
     var resume: ResumeStore.Entry? { ResumeStore.entry(position, duration, false) }
 
@@ -50,6 +55,7 @@ struct FilmState: Codable, Equatable {
             result.duration = newer.duration
             result.leaveRatio = newer.leaveRatio
             result.playSeconds = newer.playSeconds
+            result.pendingPlayback = newer.pendingPlayback
             result.versions.progress = newer.versions.progress
         }
         return result
