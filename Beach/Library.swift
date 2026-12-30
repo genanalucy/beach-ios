@@ -243,7 +243,9 @@ private struct NowPlaying: View {
 
     private func fallback(_ position: Double) {
         guard canFallback, let selected else { return }
-        if position > 0 { continuation = position }
+        // The player supplies startAt on startup failure. Once playback
+        // advances, a seek to zero must also replace an old bookmark.
+        if position.isFinite && position >= 0 { continuation = position }
         failedRoute = selected.route
         self.selected = nil
         allowSegments = true

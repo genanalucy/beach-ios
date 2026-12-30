@@ -1540,8 +1540,15 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var backgroundPolicy: Bool?
 
     var livePosition: Double {
+        guard backgroundPolicy != false else { return position }
         let value = player.position
-        return seekStarted == nil && value > 0 ? value : position
+        return seekStarted == nil && value > 0 && !staleAfterRewind(value) ? value : position
+    }
+
+    private func staleAfterRewind(_ seconds: Double) -> Bool {
+        // A zero landing can be followed by one last sample from before the seek.
+        position == 0 && seekStarted == nil && seconds > 0 && staleSeekPositions.contains(seconds)
+            && (!playing || Date().timeIntervalSince(lastTime) < 1.25)
     }
 
     private func sampleWatch(at seconds: Double, rate: Float? = nil) {
@@ -1558,6 +1565,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func playbackChanged(_ active: Bool) {
         guard playing != active else { return }
         if active {
+            if seekStarted != nil { seekStarted = Date() }
             playing = true
             sampleWatch(at: livePosition)
         } else {
@@ -1756,6 +1764,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         traffic.sample(bytes: nil, uptime: ProcessInfo.processInfo.systemUptime)
         let entryPosition = livePosition
         videoResume.enter(audio: continueAudio, playing: playing, position: entryPosition)
+        position = entryPosition
         backgroundPolicy = continueAudio
         player.mpv?.background()
         if continueAudio {
@@ -1765,7 +1774,6 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 suspendedVideoTrack = track
                 player.vlc?.currentVideoTrackIndex = -1
             }
-            position = entryPosition
             save()
         } else if playing || watch.seeks > 0 {
             pause()
@@ -1773,6 +1781,8 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     func foreground(resume: Bool) {
+        // A lock-screen seek while suspended supersedes the entry position.
+        let pending = backgroundPolicy == false && seekStarted != nil ? position : nil
         backgroundPolicy = nil
         player.mpv?.foreground()
         guard let recovery = videoResume.leave(position: livePosition, resume: resume),
@@ -1782,8 +1792,9 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             suspendedVideoTrack = nil
         }
         // Re-prime the decoder from a seek point after video output was suspended.
-        if ready, seekable, self.resume == 0, recovery.target >= 0, recovery.target < duration {
-            seek(recovery.target, manual: false, precise: true)
+        let target = pending ?? recovery.target
+        if ready, seekable, self.resume == 0, target >= 0, target < duration {
+            seek(target, manual: false, precise: true)
         }
         if recovery.play { player.play() }
     }
@@ -1796,6 +1807,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     func seek(_ seconds: Double, manual: Bool = true, precise: Bool = false) {
         guard progress != nil, !ended, !failed, seekable, seconds.isFinite, duration.isFinite, duration > 0 else { return }
+        guard manual || seconds > 0 || position == 0 else { return }
         sampleWatch(at: livePosition)
         watch.interrupt(seek: manual)
         // Both engines can repeat the old time or finish a superseded short seek.
@@ -1826,7 +1838,8 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     private func save() {
-        guard !ended, !failed, position > 0, duration > 0, resume == 0 else { return }
+        guard !ended, !failed, duration > 0, resume == 0 else { return }
+        guard position > 0 || (position == 0 && watch.seeks > 0) else { return }
         guard let (watched, seeks, hours) = watch.drain(at: position) else { return }
         progress?(position, duration, false, watched, seeks, hours)
         lastSave = Date()
@@ -1839,16 +1852,23 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     private func updateTime(_ seconds: Double) {
-        guard seconds >= 0 else { return }
+        // The suspended decoder can repeat its pre-seek time even after landing.
+        guard backgroundPolicy != false else { return }
+        // Only a deliberate seek can take an existing position back to zero.
+        // A decoder reset must not count as a landing near the start.
+        guard seconds > 0 || (seconds == 0 && position == 0) else { return }
+        guard !staleAfterRewind(seconds) else { return }
         if let seekStarted {
-            // Background suspension cancels queued seeks. The old decoder time
-            // cannot confirm or time out the target we restore on foreground.
-            guard backgroundPolicy != false else { return }
-            if seconds != position, Date().timeIntervalSince(seekStarted) < 1.25,
-               abs(position - seconds) > 2 || staleSeekPositions.contains(seconds) { return }
+            if seconds != position {
+                let recent = Date().timeIntervalSince(seekStarted) < 1.25
+                // Waiting for a source transfer can leave the old engine paused
+                // on its exact pre-seek time for much longer than the timeout.
+                if staleSeekPositions.contains(seconds) && (!playing || recent) { return }
+                if recent && abs(position - seconds) > 2 { return }
+            }
             self.seekStarted = nil
-            staleSeekPositions.removeAll()
         }
+        if seconds > 0 && !staleSeekPositions.isEmpty { staleSeekPositions.removeAll() }
         lastTime = Date()
         if stalled { stalled = false }
         let length = player.duration
