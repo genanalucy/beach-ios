@@ -155,19 +155,29 @@ extension EmbyStore {
     }
 
     func artwork(_ card: Film) async throws -> Data {
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
         guard let image = card.coverKey else { throw BeachError("暂无封面") }
-        return try await api.image(id:image,tag:card.coverVersion)
+        let data = try await api.image(id:image,tag:card.coverVersion)
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        return data
     }
 
     func entityArt(kind: String, name: String) async throws -> Data {
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
         let matches = ordered.compactMap { groups[$0]?.first?.movie }.filter { m in
             (kind == "actor" ? m.actors : m.studios).contains { $0.name == name }
         }
         let people = matches.flatMap { kind == "actor" ? $0.actors : $0.studios }
         if let entry = people.first(where:{ $0.name == name && !$0.id.isEmpty && $0.imageTag != nil }),
-           let photo = try? await api.image(id:entry.id,tag:entry.imageTag,width:240) { return photo }
+           let photo = try? await api.image(id:entry.id,tag:entry.imageTag,width:240) {
+            guard !erased, !Task.isCancelled else { throw CancellationError() }
+            return photo
+        }
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
         if kind == "studio", let rep = matches.first(where:{ $0.imageTag != nil }) {
-            return try await api.image(id:rep.id,tag:rep.imageTag,width:280)
+            let photo = try await api.image(id:rep.id,tag:rep.imageTag,width:280)
+            guard !erased, !Task.isCancelled else { throw CancellationError() }
+            return photo
         }
         throw BeachError("暂无图片")
     }
