@@ -345,8 +345,18 @@ actor EmbyStore {
     }
     var confirmedCheckins: [String: ConfirmedPlayback] = [:]
 
+    // A catalog page can cover hundreds of items. Index outstanding stops
+    // once per batch, after the await that may have changed the queue.
+    private var pendingStops: [String: SourceEdit] {
+        var stops = [String: SourceEdit]()
+        for edit in local.pending where edit.field == "progress" && edit.previousStop != nil {
+            stops[edit.item] = edit
+        }
+        return stops
+    }
+
     func preservePlayback(_ user: EmbyUserData, item: String, current: EmbyUserData,
-                          explicitZero: Bool = false) -> EmbyUserData {
+                          explicitZero: Bool = false, catalogStops: [String: SourceEdit]? = nil) -> EmbyUserData {
         if current.confirmedZero == true, !user.clearsPlayback,
            !user.hasHistory || hasOlderPlaybackDate(user, than: current) {
             var saved = current
@@ -388,7 +398,7 @@ actor EmbyStore {
         // A second detail can echo the original position before a failed
         // rewind is retried. Keep the conflict available across a restart.
         if user.hasHistory, current.hasHistory, !user.matchesStop(current),
-           let pending = local.pending.first(where: { $0.item == item && $0.field == "progress" }),
+           let pending = (catalogStops ?? pendingStops)[item],
            let stop = pending.previousStop, stop.position == 0, user.matchesStop(pending.before),
            conflictsWithReport(current, baseline: pending.before, report: stop) {
             return preservingConflict(user, observed: current, baseline: pending.before, report: stop)
@@ -638,11 +648,12 @@ actor EmbyStore {
             playbackOrder(user.historyDate) < playbackOrder(other.historyDate)
     }
 
-    private func catalogUser(_ incoming: EmbyUserData, item: String, cleared: ClearedPlayback? = nil) -> EmbyUserData {
+    private func catalogUser(_ incoming: EmbyUserData, item: String, cleared: ClearedPlayback?,
+                             stops: [String: SourceEdit]) -> EmbyUserData {
         guard let current = indexedUser(item) else { return incoming }
         let fields = indexChanges?[item]
         if current.confirmedZero == true, fields?.playback != true {
-            var saved = preservePlayback(incoming, item: item, current: current)
+            var saved = preservePlayback(incoming, item: item, current: current, catalogStops: stops)
             if fields?.favorite == true { saved.favorite = current.favorite }
             return saved
         }
@@ -653,14 +664,15 @@ actor EmbyStore {
             return saved
         }
         if !incoming.hasHistory, !incoming.clearsPlayback, current.hasHistory, fields?.playback != true {
-            var saved = preservePlayback(incoming, item: item, current: current)
+            var saved = preservePlayback(incoming, item: item, current: current, catalogStops: stops)
             if fields?.favorite == true { saved.favorite = current.favorite }
             return saved
         }
         var user = fields?.playback == true || olderPlayback(incoming, than: current) ? current : incoming
         user.favorite = fields?.favorite == true ? current.favorite : incoming.favorite
-        if !conflictedCheckins.isEmpty || viewingItems[item]?.interrupted == true || clearedPlayback[item] != nil {
-            return preservePlayback(user, item: item, current: current)
+        if stops[item]?.previousStop?.position == 0 || !conflictedCheckins.isEmpty ||
+            viewingItems[item]?.interrupted == true || clearedPlayback[item] != nil {
+            return preservePlayback(user, item: item, current: current, catalogStops: stops)
         }
         return user
     }
@@ -705,6 +717,7 @@ actor EmbyStore {
                     // A later library may fail. Protect an active player as soon as
                     // we see a conflict without publishing an incomplete catalog.
                     let observed = observedPlaybackItems
+                    let stops = observed.isEmpty ? [:] : pendingStops
                     for read in page.items {
                         var movie = read.movie
                         guard seen.insert(movie.id).inserted else { continue }
@@ -718,9 +731,8 @@ actor EmbyStore {
                         if since == nil, !conflicts.isEmpty, let conflict = conflicts[movie.id],
                            observed.contains(movie.id), indexChanges?[movie.id]?.playback != true,
                            let baseline = indexedUser(movie.id) {
-                            let report = local.pending.first { $0.item == movie.id && $0.field == "progress" }
                             movie.user = preservingConflict(movie.user, observed: previous ?? conflict, baseline: baseline,
-                                                            report: report?.previousStop)
+                                                            report: stops[movie.id]?.previousStop)
                         }
                         // The next library can echo playback from before this clear.
                         // Keep the comparison local until every page has succeeded.
@@ -744,7 +756,7 @@ actor EmbyStore {
                         }
                         if observed.contains(movie.id), movie.user.hasHistory || movie.user.hasOnlyPlaybackDate ||
                             movie.user.playCountMissing != true {
-                            let user = catalogUser(movie.user, item: movie.id, cleared: clears[movie.id])
+                            let user = catalogUser(movie.user, item: movie.id, cleared: clears[movie.id], stops: stops)
                             if since != nil, user.hasHistory || user.clearsPlayback,
                                let baseline = indexedUser(movie.id), !baseline.matchesStop(user),
                                conflicts[movie.id].map({ !hasOlderPlaybackDate(user, than: $0) }) ?? true {
@@ -812,9 +824,10 @@ actor EmbyStore {
         guard generation == epoch else { throw CancellationError() }
         try Task.checkCancellation()
         let full = since == nil
+        let stops = pendingStops
         for i in rows.indices {
             let item = rows[i].movie.id
-            rows[i].movie.user = catalogUser(rows[i].movie.user, item: item, cleared: clears[item])
+            rows[i].movie.user = catalogUser(rows[i].movie.user, item: item, cleared: clears[item], stops: stops)
         }
         if selections.count > 1 { reconcileLibraries(in: &rows, full: full) }
         let snapshot = EmbyIndex.Snapshot(updated: started, reconciled: full ? started : reconciled)
