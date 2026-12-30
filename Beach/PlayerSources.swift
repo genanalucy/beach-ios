@@ -80,7 +80,7 @@ struct SourceChooser: View {
             refreshing = true
             defer { refreshing = false }
             do {
-                try await session.discoverSources(for: film.id)
+                try await session.discoverSources(for: offered)
                 failed = false
             } catch { if !Task.isCancelled { failed = true } }
         }

@@ -593,6 +593,17 @@ final class BeachSession {
         rememberSelection(film)
     }
 
+    // A source sheet can outlive a catalog regroup. Resolve its current card
+    // before asking Emby for versions so a late lookup does not target the
+    // retired card ID.
+    func discoverSources(for film: Film) async throws {
+        let current = displayed(film)
+        guard !erased, let store = client.emby else { throw CancellationError() }
+        let updated = try await store.discoverSources(for: current.id)
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        rememberSelection(updated)
+    }
+
     func setSource(_ source: BeachSource, for film: Film) async {
         guard !erased, let store = client.emby else { return }
         if var item = try? await store.choose(source, for: film), !erased {
