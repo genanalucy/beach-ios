@@ -136,7 +136,9 @@ actor VideoFeed {
             do { bytes = try await wait(for: block.initial, reader: reader) }
             catch {
                 try Task.checkCancellation()
-                guard canRetry, !closed else { throw error }
+                // Changing network policy cannot refresh a denied signed URL.
+                // Once all readers leave, a new read can try independently.
+                guard canRetry, !closed, !(error is VideoHTTP.AccessDenied) else { throw error }
                 let retry = block.retries[wifiOnly]?.transfer ?? start(offset, wifiOnly: wifiOnly)
                 block.retries[wifiOnly]?.transfer = retry
                 bytes = try await wait(for: retry, reader: reader)
