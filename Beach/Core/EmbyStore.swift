@@ -19,11 +19,12 @@ extension EmbyUserData {
         (position == 0) == (seconds == 0) && abs(position - seconds) < 2
     }
 
+    fileprivate var positionTicks: Double { (position * 10_000_000).rounded() }
+
     // A stopped player no longer advances. Only an exact tick and Played
     // match can explain its position, even if Emby assigned a different date.
     func matchesStop(_ other: EmbyUserData) -> Bool {
-        played == other.played &&
-            (position * 10_000_000).rounded() == (other.position * 10_000_000).rounded()
+        played == other.played && positionTicks == other.positionTicks
     }
 }
 
@@ -177,23 +178,45 @@ actor EmbyStore {
     }
     var ordered: [Int] = []
     var details: [String: EmbyMovie] = [:]
-    // Keep the last known date only while this login still sees a clear.
-    // It must never become part of a history row, queued edit or backup.
-    private var clearedPlaybackDates: [String: String] = [:]
+    // A retry can echo the original stop at the exact same instant. Keep
+    // only its comparison fields for this login, outside the index and queue.
+    private struct ClearedPlayback {
+        let date: String
+        let ticks: Double
+        let played: Bool
+
+        init?(_ user: EmbyUserData?) {
+            guard let user, let date = user.historyDate else { return nil }
+            self.date = date
+            ticks = user.positionTicks
+            played = user.played
+        }
+    }
+    private var clearedPlayback: [String: ClearedPlayback] = [:]
 
     func rememberClear(_ user: EmbyUserData, item: String) {
         if user.hasHistory {
-            clearedPlaybackDates[item] = nil
-        } else if !user.hasOnlyPlaybackDate, let date = indexedUser(item)?.historyDate {
-            clearedPlaybackDates[item] = date
+            clearedPlayback[item] = nil
+        } else if !user.hasOnlyPlaybackDate, let previous = ClearedPlayback(indexedUser(item)) {
+            clearedPlayback[item] = previous
         }
     }
 
-    private func afterClear(_ user: EmbyUserData, since date: String) -> EmbyUserData {
-        guard user.hasHistory, !hasOlderPlaybackDate(user, than: date) else {
-            return EmbyUserData(favorite: user.favorite)
-        }
-        return user
+    func isStaleAfterClear(_ user: EmbyUserData, item: String) -> Bool {
+        guard let previous = clearedPlayback[item] else { return false }
+        return isStaleAfterClear(user, since: previous)
+    }
+
+    private func isStaleAfterClear(_ user: EmbyUserData, since previous: ClearedPlayback) -> Bool {
+        guard let date = user.historyDate else { return false }
+        if hasOlderPlaybackDate(user, than: previous.date) { return true }
+        return user.positionTicks == previous.ticks && user.played == previous.played &&
+            playbackOrder(date) == playbackOrder(previous.date) &&
+            validPlaybackDate(date) && validPlaybackDate(previous.date)
+    }
+
+    private func afterClear(_ user: EmbyUserData, since previous: ClearedPlayback) -> EmbyUserData {
+        user.hasHistory && !isStaleAfterClear(user, since: previous) ? user : EmbyUserData(favorite: user.favorite)
     }
     // Only track items changed while a detail or catalog request is in flight.
     struct UserChanges {
@@ -314,8 +337,8 @@ actor EmbyStore {
 
     func preservePlayback(_ user: EmbyUserData, item: String, current: EmbyUserData,
                           explicitZero: Bool = false) -> EmbyUserData {
-        if let date = clearedPlaybackDates[item] {
-            return afterClear(user, since: date)
+        if let previous = clearedPlayback[item] {
+            return afterClear(user, since: previous)
         }
         // A preview and another device seeking to zero can look identical.
         // Keep the known resume on screen, but verify before the next write.
@@ -448,7 +471,7 @@ actor EmbyStore {
         for write in writes { _ = try? writePlayerEvent(write, localOnly: true) }
         generation += 1
         erased = true
-        clearedPlaybackDates.removeAll()
+        clearedPlayback.removeAll()
         historyOrder = nil
         checkins.removeAll()
         confirmedCheckins.removeAll()
@@ -509,7 +532,7 @@ actor EmbyStore {
         try saveLocal()
         generation += 1
         rebuild([])
-        clearedPlaybackDates.removeAll()
+        clearedPlayback.removeAll()
         lastIndex = nil
         reconciled = nil
         missingIndex = true
@@ -585,11 +608,11 @@ actor EmbyStore {
             playbackOrder(user.historyDate) < playbackOrder(other.historyDate)
     }
 
-    private func catalogUser(_ incoming: EmbyUserData, item: String, cleared: String? = nil) -> EmbyUserData {
+    private func catalogUser(_ incoming: EmbyUserData, item: String, cleared: ClearedPlayback? = nil) -> EmbyUserData {
         guard let current = indexedUser(item) else { return incoming }
         let fields = indexChanges?[item]
-        if fields?.playback != true, let date = cleared ?? clearedPlaybackDates[item] {
-            var saved = afterClear(incoming, since: date)
+        if fields?.playback != true, let previous = cleared ?? clearedPlayback[item] {
+            var saved = afterClear(incoming, since: previous)
             if fields?.favorite == true { saved.favorite = current.favorite }
             return saved
         }
@@ -627,11 +650,11 @@ actor EmbyStore {
 
     private func fetchRows(_ selections: [EmbyLibrary], since: Date?, epoch: Int,
                            conflicts: inout [String: EmbyUserData]) async throws
-        -> (rows: [IndexedMovie], clears: [String: String]) {
+        -> (rows: [IndexedMovie], clears: [String: ClearedPlayback]) {
         let changes: [EmbyClient.IndexChange?] = since == nil ? [nil] : [.metadata, .user]
         var rows = [IndexedMovie]()
         var positions = [String: Int]()
-        var clears = [String: String]()
+        var clears = [String: ClearedPlayback]()
         for library in selections {
             for change in changes {
                 var start = 0
@@ -666,14 +689,22 @@ actor EmbyStore {
                         // The next library can echo playback from before this clear.
                         // Keep the comparison local until every page has succeeded.
                         if movie.user.clearsPlayback {
-                            let known = clears[movie.id] ?? clearedPlaybackDates[movie.id] ?? indexedUser(movie.id)?.historyDate
-                            if let earlierPage = previous?.historyDate,
-                               known == nil || (validPlaybackDate(earlierPage) &&
-                                   playbackOrder(earlierPage) > playbackOrder(known)) {
+                            let known = clears[movie.id] ?? clearedPlayback[movie.id] ?? ClearedPlayback(indexedUser(movie.id))
+                            if let earlierPage = ClearedPlayback(previous),
+                               known == nil || (validPlaybackDate(earlierPage.date) &&
+                                   playbackOrder(earlierPage.date) > playbackOrder(known?.date)) {
                                 clears[movie.id] = earlierPage
                             } else {
                                 clears[movie.id] = known
                             }
+                        } else if let previous, previous.hasHistory,
+                                  let cleared = clears[movie.id] ?? clearedPlayback[movie.id],
+                                  isStaleAfterClear(movie.user, since: cleared) {
+                            // Another library can echo the cleared stop after a
+                            // genuine seek in the same second on the first page.
+                            let favorite = movie.user.favorite
+                            movie.user = previous
+                            movie.user.favorite = favorite
                         }
                         if observed.contains(movie.id), movie.user.hasHistory || movie.user.hasOnlyPlaybackDate ||
                             movie.user.playCountMissing != true {
@@ -734,7 +765,7 @@ actor EmbyStore {
             since = lastIndex.addingTimeInterval(-60)
         }
         var rows: [IndexedMovie]
-        let clears: [String: String]
+        let clears: [String: ClearedPlayback]
         var conflicts: [String: EmbyUserData] = [:]
         do {
             (rows, clears) = try await fetchRows(selections, since: since, epoch: epoch, conflicts: &conflicts)
@@ -752,12 +783,12 @@ actor EmbyStore {
         if selections.count > 1 { reconcileLibraries(in: &rows, full: full) }
         let snapshot = EmbyIndex.Snapshot(updated: started, reconciled: full ? started : reconciled)
         try EmbyIndex(file: indexFile).write(rows, replacing: full, snapshot: snapshot)
-        if !clears.isEmpty || !clearedPlaybackDates.isEmpty {
+        if !clears.isEmpty || !clearedPlayback.isEmpty {
             for row in rows {
                 let item = row.movie.id
-                if row.movie.user.hasHistory { clearedPlaybackDates[item] = nil }
-                else if let date = clears[item], indexChanges?[item]?.playback != true {
-                    clearedPlaybackDates[item] = date
+                if row.movie.user.hasHistory { clearedPlayback[item] = nil }
+                else if let previous = clears[item], indexChanges?[item]?.playback != true {
+                    clearedPlayback[item] = previous
                 }
             }
         }

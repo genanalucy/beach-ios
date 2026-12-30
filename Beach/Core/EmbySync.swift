@@ -472,6 +472,13 @@ extension EmbyStore {
                 } else if change.field == "favorite" {
                     remote = favoriteRead(remote, item: change.item, current: current, echo: echo)
                 }
+                // A replica still showing the cleared stop cannot settle a new
+                // PlayedItems edit. Leave that edit queued and allow favorites.
+                if change.isManualPlaybackEdit, change.before.clearsPlayback,
+                   current.clearsPlayback, isStaleAfterClear(remote, item: change.item) {
+                    deferred[change.item] = .playback
+                    continue
+                }
             }
             let collision: Bool
             switch change.field {
