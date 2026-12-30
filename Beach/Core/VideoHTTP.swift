@@ -51,7 +51,12 @@ final class VideoHTTP: @unchecked Sendable {
         session = URLSession(configuration: config, delegate: receiver, delegateQueue: nil)
     }
 
-    deinit { session.invalidateAndCancel() }
+    deinit {
+        // Cancel each pending read once. Let URLSession drain its callbacks
+        // without enumerating tasks while FoundationNetworking removes them.
+        receiver.cancelAll()
+        session.finishTasksAndInvalidate()
+    }
 
     var downloaded: Int64 { receiver.downloaded }
 
