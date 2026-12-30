@@ -28,6 +28,15 @@ extension EmbyStore {
         guard !erased, !Task.isCancelled else { throw CancellationError() }
     }
 
+    @discardableResult
+    private func checkMediaAccess(for source: BeachSource) throws -> Film {
+        try checkMediaAccess()
+        guard let film = card(for: source), film.playbackSources.contains(where: { $0.id == source.id }) else {
+            throw BeachError("该片源已不在当前媒体库中。")
+        }
+        return film
+    }
+
     // URLSession is shared across logins. Cancel just this lookup when its
     // caller leaves, or all lookups belonging to a retired login.
     private func mediaRequest<Value: Sendable>(
@@ -51,19 +60,23 @@ extension EmbyStore {
     }
 
     func previewURL(for source: BeachSource, direct: Bool) async throws -> URL {
-        try checkMediaAccess()
-        guard row(for: source)?.versions.contains(where: { $0.id == source.id }) == true else {
-            throw BeachError("该片源不在当前媒体库中。")
-        }
         if direct { return try await resolve(source, relay: false, forPlayback: false) }
+        try checkMediaAccess(for: source)
         return try api.previewURL(for: source)
     }
 
+    private func serverVersion(_ source: BeachSource) -> String {
+        // IndexedMovie uses the item ID as a placeholder until versions arrive.
+        row(for: source)?.movie.sources.isEmpty == true ? "" : source.mediaID
+    }
+
     func resolve(_ source: BeachSource, relay: Bool, forPlayback: Bool = true) async throws -> URL {
-        try checkMediaAccess()
-        guard row(for: source) != nil else { throw BeachError("片源不在当前选库范围内") }
+        try checkMediaAccess(for: source)
         if relay {
-            return try await mediaRequest { try await $0.relayURL(id: source.itemID, sourceID: source.mediaID) }
+            let version = serverVersion(source)
+            let url = try await mediaRequest { try await $0.relayURL(id: source.itemID, sourceID: version) }
+            try checkMediaAccess(for: source)
+            return url
         }
         let info = try await mediaRequest {
             try await $0.playbackInfo(id: source.itemID, sourceID: source.mediaID,
@@ -74,7 +87,9 @@ extension EmbyStore {
 
     // A retired login must not follow a redirect from a late PlaybackInfo response.
     private func directURL(for source: BeachSource, info: EmbyPlayback) async throws -> URL {
+        try checkMediaAccess(for: source)
         let url = try await mediaRequest { try await $0.directURL(info: info, sourceID: source.mediaID) }
+        try checkMediaAccess(for: source)
         guard let url else {
             throw BeachError("Emby 未提供可用的直链，请使用自动播放。")
         }
@@ -82,18 +97,19 @@ extension EmbyStore {
     }
 
     func openStream(_ source: BeachSource, route: EmbyRoute, links: PlaybackLinks? = nil) async throws -> EmbyStream {
-        try checkMediaAccess()
-        guard let filmID = itemGroups[source.itemID], row(for: source) != nil else {
-            throw BeachError("片源不在当前选库范围内")
-        }
+        let filmID = try checkMediaAccess(for: source).id
         if route != .direct {
-            return try await mediaRequest { api in
-                try await api.serverStream(id: source.itemID, sourceID: source.mediaID, route: route) {
-                    try await self.checkMediaAccess()
+            let version = serverVersion(source)
+            let stream = try await mediaRequest { api in
+                try await api.serverStream(id: source.itemID, sourceID: version, route: route) {
+                    try await self.checkMediaAccess(for: source)
                 }
             }
+            try checkMediaAccess(for: source)
+            return stream
         }
         let info = try await mediaRequest { try await $0.playbackInfo(id: source.itemID, sourceID: source.mediaID) }
+        try checkMediaAccess(for: source)
         guard let selected = info.sources.first(where: { $0.id == source.mediaID }), !selected.requiresHeaders
         else { throw BeachError("该片源需要通过 Emby 播放。") }
         let url: URL
@@ -110,7 +126,7 @@ extension EmbyStore {
                 url = warmed
             }
         }
-        try checkMediaAccess()
+        try checkMediaAccess(for: source)
         return EmbyStream(url: url, route: .direct, sessionID: info.sessionID)
     }
 

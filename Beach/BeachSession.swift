@@ -218,7 +218,16 @@ final class BeachSession {
         return try await refreshSelection(updated, from: store)
     }
 
-    private func refreshSelection(_ film: Film, from store: EmbyStore) async throws -> Film {
+    func sourceChoice(_ source: BeachSource, for film: Film) async throws -> Film {
+        guard !erased, !Task.isCancelled, let store = client.emby else { throw CancellationError() }
+        guard film.playbackSources.contains(where: { $0.id == source.id }) else {
+            throw BeachError("该片源已不在当前媒体库中。")
+        }
+        return try await refreshSelection(film.selecting(source), from: store, requiring: source)
+    }
+
+    private func refreshSelection(_ film: Film, from store: EmbyStore,
+                                  requiring choice: BeachSource? = nil) async throws -> Film {
         // An edit or reconciliation may have completed during the detail request.
         let inContinuing = home?.continuing.contains { $0.id == film.id }
         let (current, continuing) = try await store.selection(for: film, inContinuing: inContinuing)
@@ -228,6 +237,14 @@ final class BeachSession {
             home?.continuing = continuing
         } else if let index = home?.continuing.firstIndex(where: { $0.id == film.id }) {
             home?.continuing[index] = current
+        }
+        // A sheet can survive a regroup or a version removal. Only the current
+        // card can authorize a tap, including versions added by discoverSources.
+        if let choice {
+            guard let source = current.playbackSources.first(where: { $0.id == choice.id }) else {
+                throw BeachError("该片源已不在当前媒体库中。")
+            }
+            return current.selecting(source)
         }
         let refreshed = film.displayingEmby(current)
         if film.explicitSource == true, !refreshed.playbackSources.contains(where: { $0.id == film.sourceKey }) {
@@ -542,9 +559,9 @@ final class BeachSession {
     }
 
     func discoverSources(for id: Int) async throws {
-        guard let store = client.emby else { return }
+        guard !erased, let store = client.emby else { throw CancellationError() }
         let film = try await store.discoverSources(for: id)
-        try Task.checkCancellation()
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
         rememberSelection(film)
     }
 

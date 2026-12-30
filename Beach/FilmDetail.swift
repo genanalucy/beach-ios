@@ -15,7 +15,7 @@ struct FilmDetail: View {
     @State private var editor: Editor?
     @State private var destination: Destination?
     @State private var failure: String?
-    @State private var manualSource: BeachSource?
+    @State private var manualChoice: Film?
     @State private var choosingSource = false
     @State private var previewAfterSelection = false
     @AppStorage(FrameTimeline.enabledKey) private var fullTimeline = FrameTimeline.enabledByDefault
@@ -27,7 +27,7 @@ struct FilmDetail: View {
     @AppStorage("beach.play.prepare") private var prepare = true
     @State private var preparedSource: String?
 
-    private var film: Film { session.displayed((loaded ?? initial).selecting(manualSource)) }
+    private var film: Film { session.displayed(manualChoice ?? loaded ?? initial) }
     private var duration: Double? {
         if film.state.duration > 0 { return film.state.duration }
         if let length = film.duration, length > 0 { return length }
@@ -63,7 +63,7 @@ struct FilmDetail: View {
                 HStack(spacing: 20) {
                     if fullTimeline, film.selectedSource != nil, film.playable {
                         Button("全片画面", systemImage: "rectangle.grid.2x2") {
-                            if BeachSource.shouldAsk && manualSource == nil {
+                            if BeachSource.shouldAsk && manualChoice == nil {
                                 previewAfterSelection = true
                                 choosingSource = true
                             } else {
@@ -109,7 +109,7 @@ struct FilmDetail: View {
                 if let extras, extras.stills > 0 {
                     FilmStills(id: film.id, count: extras.stills)
                 }
-                DetailRecommendations(film: film)
+                DetailRecommendations(film: film).id(film.id)
             }
             .padding(.top, 6).padding(.bottom, 22)
         }
@@ -153,24 +153,34 @@ struct FilmDetail: View {
             FilmEditor(action: action, film: film)
         }
         .sheet(isPresented: $choosingSource, onDismiss: {
-            if fullTimeline && previewAfterSelection && manualSource != nil { destination = .frames }
+            if fullTimeline && previewAfterSelection && manualChoice != nil { destination = .frames }
             previewAfterSelection = false
         }) {
             SourceChooser(film: film, current: film.selectedSource?.id, position: nil,
-                          cancel: { choosingSource = false }) { source in
-                manualSource = source
+                          cancel: { choosingSource = false }) { selected in
+                // A split can move this version to a different detail page.
+                // Clearing the one-play choice must not jump back to its sibling.
+                if selected.id != (loaded ?? initial).id {
+                    var card = selected
+                    card.explicitSource = nil
+                    loaded = session.displayed(card)
+                    failure = nil
+                }
+                manualChoice = selected
                 choosingSource = false
             }
         }
         .onChange(of: fullTimeline) { _, enabled in
             if !enabled && destination == .frames { destination = nil }
         }
-        .task(id: BeachSource.shouldAsk ? manualSource?.id : film.selectedSource?.id) {
+        .task(id: BeachSource.shouldAsk ? manualChoice?.sourceKey : film.selectedSource?.id) {
             await preload(film)
         }
         .task(id: session.revision) { await load() }
-        .task(id: initial.id) {
-            if let value = try? await session.client.extras(id: initial.id), !Task.isCancelled { extras = value }
+        .task(id: film.id) {
+            let id = film.id
+            extras = nil
+            if let value = try? await session.client.extras(id: id), !Task.isCancelled, film.id == id { extras = value }
         }
         .task { try? await session.loadPlaylists() }
     }
@@ -196,7 +206,7 @@ struct FilmDetail: View {
             if film.playable {
                 preparedSource = film.selectedSource?.id ?? "film:\(film.id)"
                 session.playing = film
-                manualSource = nil
+                manualChoice = nil
             } else { session.notice = "当前影片没有可播放的片源。" }
         } label: {
             Rectangle().fill(.black).aspectRatio(1.5, contentMode: .fit)
@@ -367,18 +377,22 @@ struct FilmDetail: View {
     }
 
     private func load() async {
+        let id = film.id
         if loaded == nil, let cached = await session.cache.detail(id: initial.id) {
             var item = await session.queue.overlay(cached)
+            guard !Task.isCancelled, film.id == id else { return }
             item.state = item.state.merging(initial.state)
             loaded = item
         }
         do {
-            let detail = try await session.detail(id: initial.id)
-            guard !Task.isCancelled else { return }
+            let detail = try await session.detail(id: id)
+            guard !Task.isCancelled, film.id == id else { return }
             await session.cache.remember(detail)
-            loaded = await session.queue.overlay(detail)
+            let item = await session.queue.overlay(detail)
+            guard !Task.isCancelled, film.id == id else { return }
+            loaded = item
             failure = nil
-        } catch { if !Task.isCancelled { failure = readableError(error) } }
+        } catch { if !Task.isCancelled, film.id == id { failure = readableError(error) } }
     }
 }
 

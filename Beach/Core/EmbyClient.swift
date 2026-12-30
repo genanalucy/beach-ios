@@ -497,6 +497,10 @@ struct EmbyClient {
         }
         try Task.checkCancellation()
         let selected = info.rows("MediaSources").first { sourceID.isEmpty || $0.string("Id") == sourceID }
+        // Legacy servers can omit the list. An explicit list supersedes the cached selection.
+        if info["MediaSources"] is [Any], selected == nil {
+            throw BeachError("该片源已不可用，请重新选择。")
+        }
         let mediaID = selected?.string("Id") ?? sourceID
         let sessionID = info.string("PlaySessionId") ?? UUID().uuidString
         var params = ["DeviceId": account.deviceID, "api_key": account.token, "PlaySessionId": sessionID]

@@ -21,7 +21,7 @@ struct PlayerView: View {
     let routeAction: String?
     let onSwitchRoute: () -> Void
     @ObservedObject var orientation: PlayerOrientation
-    let onSelect: (BeachSource, EmbyStream?, EmbyPlaybackMode, Bool) -> Void
+    let onSelect: (Film, EmbyStream?, EmbyPlaybackMode, Bool) -> Void
     let onStop: (Double) -> Void
     @Environment(BeachSession.self) private var session
 
@@ -411,20 +411,21 @@ struct PlayerView: View {
                     message: Text(issue.restart ? "是否改为从头播放新片源？" : issue.detail ?? "已保留原片源。"),
                     primaryButton: .default(Text(issue.restart ? "从头播放" : relay ? "本次通过 Emby 播放" : "重试")) {
                         begin(request.source, preference: relay ? .relay : request.mode,
-                              restart: issue.restart || request.restart)
+                              restart: issue.restart || request.restart, choice: request.choice)
                     },
                     secondaryButton: .cancel(Text("留在原片源")))
             }
     }
 
-    private func begin(_ source: BeachSource, preference: EmbyPlaybackMode = .direct, restart: Bool = false) {
+    private func begin(_ source: BeachSource, preference: EmbyPlaybackMode = .direct, restart: Bool = false,
+                       choice: Film? = nil) {
         guard transfer == nil, playback.ready else { return }
         let position = playback.livePosition
         let playing = playback.playing
         cancelGestures()
         playback.pause()
         transfer = SourceTransfer(source: source, target: restart ? 0 : position, restart: restart, wasPlaying: playing,
-                                  mode: preference, kernel: playback.player.kernel)
+                                  mode: preference, kernel: playback.player.kernel, choice: choice)
     }
 
     private func abortTransfer() {
@@ -450,7 +451,11 @@ struct PlayerView: View {
         }
         defer { deadline.cancel() }
         do {
-            let link = try await request.prepare(session: session, film: film, cacheMS: cacheMS)
+            let target = request.choice ?? film
+            let link = try await request.prepare(session: session, film: target, cacheMS: cacheMS)
+            // Probe and seek can take seconds. Leave the old player in place if
+            // the selected version disappeared before the handoff.
+            let selected = try await session.sourceChoice(request.source, for: target)
             try Task.checkCancellation()
             guard transfer === request, phase == .active, !terminal, !session.erased else { recover(request); return }
             onStop(playback.position)
@@ -461,7 +466,7 @@ struct PlayerView: View {
             stream = request.stream
             snapshot = VideoSnapshot()
             frames.prepare(url: stream?.url ?? link.url, direct: link.route == .direct)
-            onSelect(request.source, link, request.mode, request.restart)
+            onSelect(selected, link, request.mode, request.restart)
             transfer = nil
             configureRemote()
             reveal()
@@ -1423,13 +1428,14 @@ struct PlayerView: View {
                               memoryOnly: embyRelay, sourceBitrate: film.selectedSource?.bitrate)
         } else if detail == .sources {
             SourceChooser(film: film, current: film.selectedSource?.id, position: playback.position,
-                          cancel: { panel = nil }) { source in
+                          cancel: { panel = nil }) { selected in
+                guard let source = selected.selectedSource else { return }
                 panel = nil
                 if terminal || !playback.ready {
                     playback.stop()
-                    onSelect(source, nil, mode, false)
+                    onSelect(selected, nil, mode, false)
                 } else if source.id != film.sourceKey {
-                    begin(source, preference: mode)
+                    begin(source, preference: mode, choice: selected)
                 }
             }
         } else if detail == .assistant {

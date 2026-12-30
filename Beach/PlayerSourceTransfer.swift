@@ -27,6 +27,7 @@ struct SwitchError: Identifiable {
 final class SourceTransfer: Identifiable {
     let id = UUID()
     let source: BeachSource
+    let choice: Film?
     let target: Double
     let restart: Bool
     let wasPlaying: Bool
@@ -38,9 +39,11 @@ final class SourceTransfer: Identifiable {
     private var cancelled = false
     private var preparation: Task<EmbyStream, Error>?
 
-    init(source: BeachSource, target: Double, restart: Bool, wasPlaying: Bool, mode: EmbyPlaybackMode, kernel: PlaybackKernel) {
+    init(source: BeachSource, target: Double, restart: Bool, wasPlaying: Bool, mode: EmbyPlaybackMode,
+         kernel: PlaybackKernel, choice: Film? = nil) {
         player = PlaybackEngine(kernel: kernel)
         self.source = source
+        self.choice = choice
         self.target = target
         self.restart = restart
         self.wasPlaying = wasPlaying

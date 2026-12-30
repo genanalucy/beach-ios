@@ -6,26 +6,28 @@ struct SourceChooser: View {
     let current: String?
     let position: Double?
     let cancel: () -> Void
-    let select: (BeachSource) -> Void
+    let select: (Film) -> Void
     @State private var refreshing = false
     @State private var failed = false
     @State private var attempt = 0
-
-    private var sources: [BeachSource] { session.displayed(film).playbackSources }
+    @State private var pending: Task<Void, Never>?
+    @State private var selectionError: String?
 
     var body: some View {
+        let offered = session.displayed(film)
+        let sources = offered.playbackSources
         NavigationStack {
             List {
                 Section {
                     ForEach(sources) { source in
                         Button {
-                            select(source)
+                            choose(source, from: offered)
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: source.id == current ? "checkmark.circle.fill" : "circle")
                                     .foregroundStyle(source.id == current ? Color.beachAccent : Color.secondary)
                                 VStack(alignment: .leading, spacing: 5) {
-                                    Text(label(for: source)).font(.body.weight(.medium))
+                                    Text(label(for: source, in: sources)).font(.body.weight(.medium))
                                         .lineLimit(2).foregroundStyle(.primary)
                                     if !source.summary.isEmpty {
                                         Text(source.summary).font(.subheadline.monospacedDigit())
@@ -37,6 +39,7 @@ struct SourceChooser: View {
                             .multilineTextAlignment(.leading).padding(.vertical, 5)
                         }
                         .buttonStyle(.plain)
+                        .disabled(pending != nil)
                         .accessibilityAddTraits(source.id == current ? .isSelected : [])
                     }
                 } header: {
@@ -44,6 +47,7 @@ struct SourceChooser: View {
                         Text("当前播放  " + PlaybackGeometry.timestamp(position)).monospacedDigit()
                     }
                 } footer: {
+                    if let selectionError { Text(selectionError).foregroundStyle(.red) }
                     if sources.count == 1 {
                         if refreshing {
                             ProgressView("正在查询其他版本…")
@@ -60,11 +64,17 @@ struct SourceChooser: View {
             .beachBackground(grouped: true)
             .navigationTitle("选择片源").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消", action: cancel) }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        pending?.cancel()
+                        cancel()
+                    }
+                }
             }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .onDisappear { pending?.cancel() }
         .task(id: attempt) {
             guard sources.count == 1 else { return }
             refreshing = true
@@ -76,7 +86,22 @@ struct SourceChooser: View {
         }
     }
 
-    private func label(for source: BeachSource) -> String {
+    private func choose(_ source: BeachSource, from offered: Film) {
+        guard pending == nil else { return }
+        selectionError = nil
+        pending = Task { @MainActor in
+            defer { pending = nil }
+            do {
+                let selected = try await session.sourceChoice(source, for: offered)
+                guard !Task.isCancelled, !session.erased else { return }
+                select(selected)
+            } catch {
+                if !Task.isCancelled, !session.erased { selectionError = readableError(error) }
+            }
+        }
+    }
+
+    private func label(for source: BeachSource, in sources: [BeachSource]) -> String {
         let matches = sources.filter { $0.displayName == source.displayName }
         guard matches.count > 1, let index = matches.firstIndex(where: { $0.id == source.id }) else {
             return source.displayName

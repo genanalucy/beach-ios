@@ -155,9 +155,9 @@ private struct NowPlaying: View {
                           position: nil, cancel: {
                 choose = false
                 if error == nil { close() }
-            }) { source in
+            }) { selected in
                 choose = false
-                changed(source, nil, mode, false)
+                changed(selected, nil, mode, false)
             }
             .interactiveDismissDisabled()
         }
@@ -255,10 +255,9 @@ private struct NowPlaying: View {
         attempt = UUID()
     }
 
-    private func changed(_ source: BeachSource, _ stream: EmbyStream?, _ preference: EmbyPlaybackMode, _ restart: Bool) {
-        // A chooser can outlive a catalog refresh. Resolve its explicit item
-        // against the current index before opening a new stream.
-        if stream == nil { film = session.displayed(film).selecting(source) }
+    private func changed(_ choice: Film, _ stream: EmbyStream?, _ preference: EmbyPlaybackMode, _ restart: Bool) {
+        guard let source = choice.selectedSource else { return }
+        film = choice
         checkedSources = stream != nil
         chosen = source
         session.playingSourceID = source.id
