@@ -2,10 +2,11 @@ import Foundation
 
 struct HomeLayout: Codable, Equatable {
     enum Slot: String, Codable, CaseIterable {
-        case search, shortcuts, continuing, recent, walls, recommended
+        case hero, search, shortcuts, continuing, recent, walls, recommended
 
         var title: String {
             switch self {
+            case .hero: "滚动海报"
             case .search: "搜索"
             case .shortcuts: "快捷入口"
             case .continuing: "横向影片"
@@ -17,6 +18,7 @@ struct HomeLayout: Codable, Equatable {
 
         var defaultSource: Source? {
             switch self {
+            case .hero: .recent
             case .continuing: .continuing
             case .recent: .recent
             case .recommended: .recommended
@@ -113,6 +115,7 @@ struct HomeLayout: Codable, Equatable {
 
         func preview(_ films: [Film]) -> [Film] {
             switch id {
+            case .hero: CatalogPresentation.hero(films)
             case .recent: CatalogPresentation.recent(films)
             default: Array(films.prefix(20))
             }
@@ -135,6 +138,10 @@ struct HomeLayout: Codable, Equatable {
               var layout = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
         var seen = Set<Slot>()
         layout.rows = layout.rows.filter { seen.insert($0.id).inserted }
+        if seen.count == Slot.allCases.count - 1 && !seen.contains(.hero) {
+            layout.rows.insert(Row(.hero), at: 0)
+            seen.insert(.hero)
+        }
         for slot in Slot.allCases where !seen.contains(slot) { layout.rows.append(Row(slot)) }
         return layout
     }

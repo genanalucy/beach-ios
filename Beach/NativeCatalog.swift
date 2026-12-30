@@ -94,7 +94,7 @@ private struct AccountCatalog: View {
                         }
                     }
                 }
-            }.padding(.top, 12)
+            }.padding(.top, layout.visible.first?.id == .hero ? 0 : 12)
         }
         .beachBackground()
         .navigationTitle("Beach")
@@ -121,6 +121,11 @@ private struct AccountCatalog: View {
             }.buttonStyle(.plain).padding(.horizontal)
         case .shortcuts:
             CatalogShortcuts(seed: seed)
+        case .hero:
+            if let home = session.home {
+                HomeFilms(row: row, home: home, seed: seed, changing: changing, shuffle: shuffle)
+                    .id(row)
+            }
         case .walls:
             if session.home != nil { DiscoverWalls() }
         case .continuing, .recent, .recommended:
@@ -252,7 +257,13 @@ private struct HomeFilms: View {
                 RetryStrip(message: failure) { attempt += 1 }
             } else if let items {
                 if items.isEmpty {
+                    if row.id == .hero { EmptyView() } else {
                     Text("暂无\(row.source.title)影片").font(.subheadline).foregroundStyle(.secondary).padding(.horizontal)
+                    }
+                } else if row.id == .hero {
+                    HomeHeroBanner(items: items, row: row, libraryName: libraryName,
+                                   destination: AnyView(destination), changing: changing,
+                                   shuffle: shuffle)
                 } else if row.id == .continuing {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: 12) {

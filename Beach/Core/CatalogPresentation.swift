@@ -1,6 +1,11 @@
 import Foundation
 
 enum CatalogPresentation {
+    static func hero<Item: Identifiable>(_ films: [Item]) -> [Item] {
+        var seen = Set<Item.ID>()
+        return films.filter { seen.insert($0.id).inserted }.prefix(8).map { $0 }
+    }
+
     static func recent<Item: Identifiable>(_ films: [Item]) -> [Item] {
         var seen = Set<Item.ID>()
         var preview = [Item]()
