@@ -39,7 +39,7 @@ extension EmbyStore {
             try checkMediaAccess()
             return try await fetch(api)
         }
-        cancelMediaRequests[id] = { request.cancel() }
+        cancelMediaRequests[id] = { _ in request.cancel() }
         defer { cancelMediaRequests[id] = nil }
         let result = await withTaskCancellationHandler {
             await request.result
@@ -114,8 +114,50 @@ extension EmbyStore {
         return EmbyStream(url: url, route: .direct, sessionID: info.sessionID)
     }
 
+    private func cancelWaiter(_ id: UUID) {
+        cancelMediaRequests.removeValue(forKey: id)?(self)
+    }
+
+    private func wait<Value>(for lookup: MediaLookup<Value>) async throws -> Value {
+        let id = UUID()
+        let value = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { reply in
+                lookup.waiters[id] = reply
+                cancelMediaRequests[id] = { _ in
+                    // The last consumer waits for the producer to unwind its
+                    // conflict tracking. New reads skip the cancelled task.
+                    if lookup.waiters.count == 1 {
+                        lookup.task?.cancel()
+                    } else {
+                        lookup.waiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+                    }
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id) }
+        }
+        try checkMediaAccess()
+        guard lookup.epoch == generation else { throw CancellationError() }
+        return value
+    }
+
+    private func finish<Value>(_ lookup: MediaLookup<Value>, _ result: Result<Value, Error>) {
+        for (id, reply) in lookup.waiters {
+            cancelMediaRequests[id] = nil
+            if Task.isCancelled || erased || lookup.epoch != generation {
+                reply.resume(throwing: CancellationError())
+            } else {
+                reply.resume(with: result)
+            }
+        }
+        lookup.waiters.removeAll()
+        lookup.task = nil
+    }
+
     func detailMovie(_ item: String, refresh: Bool = false) async throws -> EmbyMovie {
         try checkMediaAccess()
+        if !refresh, let current = movieLookups[item], current.epoch == generation,
+           current.task?.isCancelled == false { return try await wait(for: current) }
         if !refresh, let value = details[item] { return value }
         let epoch = generation
         var reads = detailReads[item] ?? DetailReads()
@@ -123,10 +165,25 @@ extension EmbyStore {
         reads.issued += 1
         let request = reads.issued
         detailReads[item] = reads
+        let lookup = MediaLookup<EmbyMovie>(epoch: epoch)
+        movieLookups[item] = lookup
+        lookup.task = Task {
+            defer { if movieLookups[item] === lookup { movieLookups[item] = nil } }
+            do {
+                let movie = try await fetchMovie(item, epoch: epoch, request: request)
+                finish(lookup, .success(movie))
+            } catch { finish(lookup, .failure(error)) }
+        }
+        return try await wait(for: lookup)
+    }
+
+    private func fetchMovie(_ item: String, epoch: Int, request: Int) async throws -> EmbyMovie {
         defer {
             detailReads[item]?.pending -= 1
             if detailReads[item]?.pending == 0 { detailReads[item] = nil }
         }
+        try checkMediaAccess()
+        guard generation == epoch else { throw CancellationError() }
         let response = try await api.movie(id:item)
         var movie = response.movie
         try checkMediaAccess()
@@ -173,8 +230,29 @@ extension EmbyStore {
             guard let primary = primary(id) else { throw BeachError("影片不可用") }
             item = primary.itemID
         }
-        let epoch = generation
-        let info = try await mediaRequest { try await $0.playbackInfo(id: item, forPlayback: false) }
+        // Rebuilding the library can move an item to another film while
+        // PlaybackInfo is in flight. Its result belongs to the original card.
+        if let current = sourceLookups[item], current.filmID == id,
+           current.lookup.epoch == generation, current.lookup.task?.isCancelled == false {
+            return try await wait(for: current.lookup)
+        }
+        let lookup = MediaLookup<Film>(epoch: generation)
+        sourceLookups[item] = (id, lookup)
+        lookup.task = Task {
+            defer { if sourceLookups[item]?.lookup === lookup { sourceLookups[item] = nil } }
+            do {
+                let film = try await fetchSources(for: id, item: item, epoch: lookup.epoch)
+                finish(lookup, .success(film))
+            } catch { finish(lookup, .failure(error)) }
+        }
+        return try await wait(for: lookup)
+    }
+
+    private func fetchSources(for id: Int, item: String, epoch: Int) async throws -> Film {
+        try checkMediaAccess()
+        guard generation == epoch else { throw CancellationError() }
+        let info = try await api.playbackInfo(id: item, forPlayback: false)
+        try checkMediaAccess()
         guard epoch == generation, let index = groups[id]?.firstIndex(where: { $0.movie.id == item }) else {
             throw CancellationError()
         }
@@ -188,7 +266,7 @@ extension EmbyStore {
     func playbackFilm(_ film: Film, ask: Bool = BeachSource.shouldAsk) async -> Film {
         guard film.explicitSource != true, film.playbackSources.count <= 1,
               let source = primary(film.id) else { return film }
-        if cards[film.id]?.playbackSources.count == 1 {
+        if cards[film.id]?.playbackSources.count == 1, ask || details[source.itemID] == nil {
             _ = try? await detailMovie(source.itemID)
         }
         if ask, !Task.isCancelled, cards[film.id]?.playbackSources.count == 1,

@@ -262,6 +262,17 @@ actor EmbyStore {
         }
     }
     var detailReads: [String: DetailReads] = [:]
+    // Only the newest read accepts additional consumers. An explicit refresh
+    // can supersede an older read without dropping its existing waiters.
+    final class MediaLookup<Value: Sendable> {
+        let epoch: Int
+        var task: Task<Void, Never>?
+        var waiters: [UUID: CheckedContinuation<Value, Error>] = [:]
+
+        init(epoch: Int) { self.epoch = epoch }
+    }
+    var movieLookups: [String: MediaLookup<EmbyMovie>] = [:]
+    var sourceLookups: [String: (filmID: Int, lookup: MediaLookup<Film>)] = [:]
 
     func recordUserChanges(_ user: EmbyUserData, item: String, field: String?, fromDetail: Bool) {
         guard indexChanges != nil || (!fromDetail && detailReads[item] != nil),
@@ -478,7 +489,7 @@ actor EmbyStore {
     var starting: [String: (playback: EmbyPlaybackReport, task: Task<Bool, Error>)] = [:]
     var progressReport: (playback: EmbyPlaybackReport, task: Task<Bool, Error>)?
     var stopping: [UUID: (item: String, task: Task<Void, Error>)] = [:]
-    var cancelMediaRequests: [UUID: @Sendable () -> Void] = [:]
+    var cancelMediaRequests: [UUID: (isolated EmbyStore) -> Void] = [:]
     var searchText: [Int: String] = [:]
     var ranking: (seed: Int, hidden: Bool, related: Int?, follows: [BeachFollow], rows: [(Int,String)])?
     private var reconciled: Date?
@@ -523,7 +534,7 @@ actor EmbyStore {
         for start in starting.values { start.task.cancel() }
         progressReport?.task.cancel()
         for stop in stopping.values { stop.task.cancel() }
-        for cancel in cancelMediaRequests.values { cancel() }
+        for cancel in cancelMediaRequests.values { cancel(self) }
         cancelMediaRequests.removeAll()
         // Never yield between cancelling the old reports and closing this login.
         for write in writes { _ = try? writePlayerEvent(write, localOnly: true) }
