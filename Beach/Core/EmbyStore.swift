@@ -364,9 +364,10 @@ actor EmbyStore {
         // A preview and another device seeking to zero can look identical.
         // Keep the known resume on screen, but verify before the next write.
         if !user.hasHistory, !user.clearsPlayback, current.hasHistory {
-            // An explicit reset between versions must still interrupt the old
-            // player even when the detail omits the count.
-            if explicitZero, !user.hasOnlyPlaybackDate, viewingItems[item]?.stopped != nil {
+            // An explicit reset during a report or between versions must
+            // interrupt the old player even when the detail omits the count.
+            if explicitZero, !user.hasOnlyPlaybackDate,
+               viewingItems[item]?.stopped != nil || reportReads.values.contains(where: { $0.item == item }) {
                 return user
             }
             if user.hasOnlyPlaybackDate, playbackOrder(user.lastPlayed) > playbackOrder(current.lastPlayed) {
