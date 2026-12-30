@@ -390,6 +390,16 @@ extension EmbyStore {
         guard !activeSync, !erased else { return }
         activeSync = true
         defer { activeSync = false }
+        do {
+            try await flushPending(counting: &conflicts)
+        } catch {
+            // URLSession can finish a cancelled request with URLError.cancelled.
+            try Task.checkCancellation()
+            throw error
+        }
+    }
+
+    private func flushPending(counting conflicts: inout Int) async throws {
         var deferred: [String: EmbyClient.IncompleteRead] = [:]
         var awaitingStart = Set<String>()
         var beforeWrites: [String: EmbyUserData] = [:]
@@ -457,6 +467,7 @@ extension EmbyStore {
                 }
             }
             guard !erased else { throw CancellationError() }
+            try Task.checkCancellation()
             // A favorite reversal can read the same pre-write state twice.
             // Any different read or playback edit ends that protection.
             let echo = beforeWrites[change.item].map {
@@ -667,6 +678,7 @@ extension EmbyStore {
               UserChanges(current, replacing: initial, field: nil).playback else { return nil }
         let checked = try? await api.userData(id: change.item, fallbackFavorite: current.favorite, verifying: current)
         guard !erased else { throw CancellationError() }
+        try Task.checkCancellation()
         let latest = indexedUser(change.item) ?? current
         let changes = UserChanges(latest, replacing: current, field: nil)
         var saved = changes.playback ? latest : checked ?? reportReads[change.nonce]?.changed ?? latest
