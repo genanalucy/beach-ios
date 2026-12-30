@@ -6,6 +6,7 @@ struct DetailImage: View {
     let id: Int
     let index: Int
     let mode: ContentMode
+    var accessibilityText: String? = nil
     @State private var picture: UIImage?
     @State private var failed = false
     @State private var retry = 0
@@ -27,6 +28,8 @@ struct DetailImage: View {
             }
         }
         .clipped()
+        .accessibilityHidden(accessibilityText == nil)
+        .accessibilityLabel(accessibilityText ?? "")
         .task(id: "\(key)-\(retry)") {
             let token = key as NSString
             picture = Self.cache.object(forKey: token)
@@ -83,7 +86,9 @@ struct FilmStills: View {
                 TabView(selection: $page) {
                     ForEach(1...count, id: \.self) { index in
                         if abs(page - index) <= 1 {
-                            DetailImage(id: id, index: index, mode: .fit).tag(index)
+                            DetailImage(id: id, index: index, mode: .fit,
+                                        accessibilityText: "剧照 \(index)，共 \(count) 张")
+                                .tag(index)
                         } else { Color.black.tag(index) }
                     }
                 }.tabViewStyle(.page(indexDisplayMode: .never)).ignoresSafeArea()
