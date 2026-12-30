@@ -77,7 +77,7 @@ final class BeachSession {
                 home?.recommended.removeAll { $0.id == film.id }
                 if let home { await cache.writeHome(home) }
             } else { await refresh() }
-        } catch { if !erased, !Task.isCancelled { notice = readableError(error) } }
+        } catch { if !erased, !Task.isCancelled, !(error is CancellationError) { notice = readableError(error) } }
     }
     private var playlistIDs: [Int: Int] = [:]
 
@@ -292,7 +292,7 @@ final class BeachSession {
                     if let home { await cache.writeHome(home) }
                 }
             }
-        } catch { notice = readableError(error) }
+        } catch { if !erased, !Task.isCancelled { notice = readableError(error) } }
     }
 
     private func updateContinuing(_ film: Film) {
@@ -318,24 +318,34 @@ final class BeachSession {
                 do {
                     let before = await store.pendingCount
                     try await store.flush(counting: &count)
+                    guard !erased, !Task.isCancelled else { return }
                     if before > 0 { syncError = nil }
-                } catch { syncError = readableError(error) }
+                } catch {
+                    if !erased, !Task.isCancelled, !(error is CancellationError) {
+                        syncError = readableError(error)
+                    }
+                    return
+                }
+                guard !erased, !Task.isCancelled else { return }
                 conflicts += count
                 let changed = await store.takeReconciledFilms()
-                if !erased, !changed.isEmpty {
+                guard !erased, !Task.isCancelled else { return }
+                if !changed.isEmpty {
                     for film in changed { rememberSelection(film) }
                     await replaceHome()
                 }
+                guard !erased, !Task.isCancelled else { return }
                 pending += await store.pendingCount
                 if await queue.count == 0 { continue }
             }
+            guard !erased, !Task.isCancelled else { return }
             guard pending > 0 else { syncError = nil; continue }
             do {
                 let result = try await queue.sync(using: client)
                 // Only the visible list was changed optimistically. Recover
                 // conflicted cards at their confirmed positions, even after a clear.
                 let saved = result.progressConflicts.isEmpty ? nil : await cache.readHome()
-                guard !erased else { return }
+                guard !erased, !Task.isCancelled else { return }
                 playlistIDs.merge(result.playlistIDs) { _, new in new }
                 personalRevision += 1
                 pending = result.pending + (await client.emby?.pendingCount ?? 0)
@@ -371,13 +381,18 @@ final class BeachSession {
                     home = current
                 }
                 if !result.hasPendingProgress { continuingBeforeEdits = nil }
-                playlists = await queue.playlists()
+                let refreshedPlaylists = await queue.playlists()
+                guard !erased, !Task.isCancelled else { return }
+                playlists = refreshedPlaylists
                 syncError = result.errorMessage
             } catch {
+                guard !erased, !Task.isCancelled else { return }
                 pending = await queue.count
-                syncError = readableError(error)
+                if !erased, !Task.isCancelled, !(error is CancellationError) {
+                    syncError = readableError(error)
+                }
             }
-        } while syncAgain && !erased
+        } while syncAgain && !erased && !Task.isCancelled
     }
 
     func loadPlaylists() async throws {
