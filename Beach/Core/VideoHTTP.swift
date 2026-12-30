@@ -34,6 +34,13 @@ struct VideoFileVersion: Sendable {
 /// The resolver has already selected the URL. Reuse its connection across
 /// reads, but never follow another redirect or let URLSession cache the response.
 final class VideoHTTP: @unchecked Sendable {
+    /// HTTP authorization failures need to remain distinguishable from an
+    /// invalid range. A prepared read can be denied while a foreground read
+    /// is still allowed to retry the same URL once it has been claimed.
+    struct AccessDenied: Error, Sendable, Equatable {
+        let statusCode: Int
+    }
+
     private let url: URL
     private let receiver = VideoReceiver()
     private let session: URLSession
@@ -206,12 +213,18 @@ private final class VideoReceiver: NSObject, URLSessionDataDelegate, @unchecked 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         let id = dataTask.taskIdentifier
-        let accepted = lock.withLock {
-            guard let http = response as? HTTPURLResponse, let job = pending[id] else { return false }
-            return job.accept(http)
+        let rejection: Error? = lock.withLock {
+            guard let http = response as? HTTPURLResponse, let job = pending[id] else {
+                return URLError(.badServerResponse)
+            }
+            if job.accept(http) { return nil }
+            if http.statusCode == 401 || http.statusCode == 403 {
+                return VideoHTTP.AccessDenied(statusCode: http.statusCode)
+            }
+            return URLError(.badServerResponse)
         }
-        completionHandler(accepted ? .allow : .cancel)
-        if !accepted { fail(id, URLError(.badServerResponse)) }
+        completionHandler(rejection == nil ? .allow : .cancel)
+        if let rejection { fail(id, rejection) }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
