@@ -72,6 +72,9 @@ struct SourceEdit: Codable {
     var playback: EmbyPlaybackReport?
     // A replaced stop may have reached Emby even when we lost its response.
     var previousStop: EmbyUserData?
+    // The stop request returned successfully, but its follow-up verification
+    // may have been cancelled before the edit was acknowledged locally.
+    var stopDelivered: Bool?
     // A cancelled catalog pass or a cleared index can lose a seek that
     // already superseded this stop. Keep it only until the retry settles.
     var stopConflict: EmbyUserData?
