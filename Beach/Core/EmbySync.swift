@@ -516,8 +516,10 @@ extension EmbyStore {
                 switch change.field {
                 case "favorite":
                     try await api.favorite(id:change.item,value:change.target.favorite)
+                    try Task.checkCancellation()
                 case "played","history":
                     try await api.played(id:change.item,value:change.target.played)
+                    try Task.checkCancellation()
                 default:
                     if let initial { reportReads[change.nonce] = ReportRead(item: change.item, initial: initial) }
                     defer { reportReads[change.nonce] = nil }
@@ -535,6 +537,7 @@ extension EmbyStore {
                         try await api.report(id:change.item,sourceID:change.source,playback:playback ?? .local(),
                             position:change.target.position,paused:true,event:.stop)
                         guard !erased else { throw CancellationError() }
+                        try Task.checkCancellation()
                         if let checked = try await recheckReport(change, initial: initial) {
                             if checked.conflict { conflicts += 1 }
                             else { try acknowledge(change, user: checked.user, refresh: true) }

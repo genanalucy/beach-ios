@@ -324,7 +324,6 @@ final class BeachSession {
                     if !erased, !Task.isCancelled, !(error is CancellationError) {
                         syncError = readableError(error)
                     }
-                    return
                 }
                 guard !erased, !Task.isCancelled else { return }
                 conflicts += count
