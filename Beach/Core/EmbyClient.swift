@@ -241,9 +241,6 @@ struct EmbyClient {
             throw BeachError("请填写 Emby 地址和端口。")
         }
         try Connection.checkHost(host)
-        guard scheme != "http" || RedirectTarget.isLocal(host) else {
-            throw BeachError("公网 Emby 地址请使用 HTTPS。")
-        }
         var path = parts.path
         while path.hasSuffix("/") { path.removeLast() }
         if path.lowercased().hasSuffix("/emby") { path.removeLast(5) }

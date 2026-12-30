@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 struct HomeHeroBanner: View {
     @Environment(BeachSession.self) private var session
@@ -8,24 +7,8 @@ struct HomeHeroBanner: View {
     @AppStorage(BeachBackgroundStyle.storageKey) private var style: BeachBackgroundStyle = .bay
     @Environment(\.colorScheme) private var scheme
     let items: [Film]
-    let row: HomeLayout.Row
-    let libraryName: String?
-    let destination: AnyView
-    let changing: Bool
-    let shuffle: () async -> Void
     var immersiveTop = false
     @State private var currentIndex = 0
-
-    private var topSafeInset: CGFloat {
-        UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first(where: { $0.activationState == .foregroundActive })?
-            .keyWindow?.safeAreaInsets.top
-        ?? UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first?.keyWindow?.safeAreaInsets.top
-        ?? 54
-    }
 
     var body: some View {
         let bg = style.base(scheme)
@@ -51,18 +34,6 @@ struct HomeHeroBanner: View {
                 ], startPoint: .top, endPoint: .bottom)
                 .allowsHitTesting(false)
             }
-            .overlay(alignment: .topLeading) {
-                sourceControl
-                    .padding(.top, immersiveTop ? topSafeInset + 48 : 14)
-                    .padding(.leading, 16)
-            }
-            .overlay(alignment: .topTrailing) {
-                if let shown = items[safe: currentIndex] {
-                    favoriteButton(session.displayed(shown))
-                        .padding(.top, immersiveTop ? topSafeInset + 44 : 10)
-                        .padding(.trailing, 12)
-                }
-            }
             .overlay(alignment: .bottom) {
                 if let shown = items[safe: currentIndex] {
                     editorial(session.displayed(shown))
@@ -76,55 +47,6 @@ struct HomeHeroBanner: View {
             guard !Task.isCancelled, !items.isEmpty else { return }
             withAnimation(.easeInOut(duration: 0.45)) { currentIndex = (currentIndex + 1) % items.count }
         }
-    }
-
-    private var sourceControl: some View {
-        Group {
-            if row.source == .recommended {
-                Button { Task { await shuffle() } } label: {
-                    HStack(spacing: 6) {
-                        if changing { ProgressView().tint(.white) } else { Image(systemName: "shuffle") }
-                        Text(libraryName ?? row.source.title)
-                    }
-                }.disabled(changing)
-            } else {
-                NavigationLink { destination } label: {
-                    HStack(spacing: 5) {
-                        Text(libraryName ?? row.source.title)
-                        Text("\(items.count)").foregroundStyle(.white.opacity(0.65))
-                        Image(systemName: "chevron.right").font(.caption.bold())
-                    }
-                }
-            }
-        }
-        .font(.subheadline.weight(.semibold))
-        .foregroundStyle(.white)
-        .padding(.horizontal, 12)
-        .frame(minHeight: 34)
-        .background {
-            Capsule().fill(.ultraThinMaterial)
-                .overlay(Capsule().fill(.black.opacity(0.24)))
-                .overlay(Capsule().stroke(.white.opacity(0.20), lineWidth: 0.5))
-        }
-        .environment(\.colorScheme, .dark)
-    }
-
-    private func favoriteButton(_ shown: Film) -> some View {
-        Button { Task { await session.edit(.favorite(!shown.state.favorite), for: shown) } } label: {
-            Image(systemName: shown.state.favorite ? "heart.fill" : "heart")
-                .foregroundStyle(shown.state.favorite ? Color(red: 1, green: 0.33, blue: 0.49) : .white)
-                .frame(width: 40, height: 40)
-                .background {
-                    Circle().fill(.ultraThinMaterial)
-                        .overlay(Circle().fill(.black.opacity(0.24)))
-                        .overlay(Circle().stroke(.white.opacity(0.20), lineWidth: 0.5))
-                }
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(shown.state.favorite ? "取消收藏" : "收藏")
-        .environment(\.colorScheme, .dark)
     }
 
     private func editorial(_ shown: Film) -> some View {

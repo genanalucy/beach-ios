@@ -63,6 +63,7 @@ struct FollowedLibrary: View {
 
 struct PersonalLibrary: View {
     @Environment(BeachSession.self) private var session
+    @AppStorage("beach.home.heroMode") private var heroMode = "latest"
     @State private var summary: PersonalSummary?
     @State private var summaryError: String?
 
@@ -121,6 +122,10 @@ struct PersonalLibrary: View {
                     }
                 }
                 BeachBackgroundPicker()
+                Picker("首页滚动海报", selection: $heroMode) {
+                    Text("最新入库").tag("latest")
+                    Text("随机").tag("random")
+                }
                 NavigationLink { PlayerSettings() } label: {
                     Label("播放器设置", systemImage: "slider.horizontal.3")
                 }

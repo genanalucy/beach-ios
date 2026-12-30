@@ -16,6 +16,8 @@ private struct AccountCatalog: View {
     @State private var editing = false
     @State private var changing = false
     @State private var seed = 0
+    @AppStorage("beach.home.heroMode") private var heroMode = "latest"
+    @State private var heroSeed = Int.random(in: 1...1_000_000)
     @State private var showTop = false
     private enum Anchor: Hashable { case top }
 
@@ -55,7 +57,13 @@ private struct AccountCatalog: View {
                 layout = updated
             }
         }
-        .onChange(of: session.revision) { _, _ in seed = 0 }
+        .onChange(of: session.revision) { _, _ in
+            seed = 0
+            heroSeed = Int.random(in: 1...1_000_000)
+        }
+        .onChange(of: heroMode) { _, mode in
+            if mode == "random" { heroSeed = Int.random(in: 1...1_000_000) }
+        }
         .refreshable { await session.refresh() }
     }
 
@@ -120,33 +128,18 @@ private struct AccountCatalog: View {
     @ViewBuilder
     private func section(_ row: HomeLayout.Row) -> some View {
         switch row.id {
-        case .search:
-            NavigationLink {
-                BrowseFilms(searchMode: true)
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass").accessibilityHidden(true)
-                    Text("搜索片名、番号、演员").multilineTextAlignment(.leading)
-                    Spacer(minLength: 0)
-                }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 14).padding(.vertical, 10)
-                .frame(minHeight: 46)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-                .contentShape(Rectangle())
-            }.buttonStyle(.plain).padding(.horizontal)
-        case .shortcuts:
-            CatalogShortcuts(seed: seed)
         case .hero:
             if let home = session.home {
-                HomeFilms(row: row, home: home, seed: seed, changing: changing, shuffle: shuffle, immersiveTop: immersiveHero)
+                HomeFilms(row: row, home: home, seed: seed, heroMode: heroMode, heroSeed: heroSeed,
+                          changing: changing, shuffle: shuffle, immersiveTop: immersiveHero)
                     .id(row)
             }
         case .walls:
             if session.home != nil { DiscoverWalls() }
         case .continuing, .recent, .recommended:
             if let home = session.home {
-                HomeFilms(row: row, home: home, seed: seed, changing: changing, shuffle: shuffle, immersiveTop: false)
+                HomeFilms(row: row, home: home, seed: seed, heroMode: heroMode, heroSeed: heroSeed,
+                          changing: changing, shuffle: shuffle, immersiveTop: false)
                     .id(row)
             }
         }
@@ -165,46 +158,6 @@ private struct AccountCatalog: View {
             session.home?.recommended = items
             if let home = session.home { await session.cache.writeHome(home) }
         } catch { session.notice = readableError(error) }
-    }
-}
-
-private struct CatalogShortcuts: View {
-    let seed: Int
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            links.padding(.horizontal)
-            ScrollView(.horizontal, showsIndicators: false) {
-                links.fixedSize(horizontal: true, vertical: false).padding(.horizontal)
-            }
-        }.buttonStyle(.plain)
-    }
-
-    private var links: some View {
-        HStack(spacing: 12) {
-            NavigationLink { WatchHistory() } label: {
-                shortcut("观看历史", "clock.arrow.circlepath")
-            }
-            NavigationLink { BrowseFilms(scope: "favorite") } label: {
-                shortcut("我的收藏", "heart.fill")
-            }
-            NavigationLink { BrowseFilms(scope: "later") } label: {
-                shortcut("稍后看", "bookmark.fill")
-            }
-            NavigationLink { RecommendationLibrary(hidden: false, initialSeed: seed) } label: {
-                shortcut("为你推荐", "sparkles.rectangle.stack.fill")
-            }
-        }
-    }
-
-    private func shortcut(_ title: String, _ symbol: String) -> some View {
-        VStack(spacing: 6) {
-            Image(systemName: symbol).font(.title3.weight(.medium))
-                .foregroundStyle(Color.beachAccent).accessibilityHidden(true)
-            Text(title).font(.footnote.weight(.medium)).fixedSize()
-        }
-        .frame(minWidth: 56, maxWidth: .infinity, minHeight: 48)
-        .contentShape(Rectangle())
     }
 }
 
@@ -238,6 +191,8 @@ private struct HomeFilms: View {
     let row: HomeLayout.Row
     let home: BeachHome
     let seed: Int
+    let heroMode: String
+    let heroSeed: Int
     let changing: Bool
     let shuffle: () async -> Void
     let immersiveTop: Bool
@@ -247,10 +202,16 @@ private struct HomeFilms: View {
     @State private var attempt = 0
 
     private var needsQuery: Bool {
-        row.needsQuery || row.usesIndex(emby: session.client.emby != nil)
+        if row.id == .hero && heroMode == "random" {
+            return session.client.emby != nil || row.needsQuery || row.usesIndex(emby: session.client.emby != nil)
+        }
+        return row.needsQuery || row.usesIndex(emby: session.client.emby != nil)
     }
 
     private var queryKey: String {
+        if row.id == .hero {
+            return "\(session.historyRevision)/hero/\(heroMode)/\(heroSeed)/\(attempt)"
+        }
         guard needsQuery else { return "" }
         return "\(session.historyRevision)/\(row.source == .recommended ? seed : 0)/\(attempt)"
     }
@@ -263,6 +224,9 @@ private struct HomeFilms: View {
         case .recent: films = home.recent
         case .recommended: films = home.recommended
         case .favorite, .later: return nil
+        }
+        if row.id == .hero && heroMode == "random" {
+            return CatalogPresentation.randomHero(home.recommended + home.recent, seed: heroSeed)
         }
         return row.preview(row.sort.order(films))
     }
@@ -278,9 +242,7 @@ private struct HomeFilms: View {
                     Text("暂无\(row.source.title)影片").font(.subheadline).foregroundStyle(.secondary).padding(.horizontal)
                     }
                 } else if row.id == .hero {
-                    HomeHeroBanner(items: items, row: row, libraryName: libraryName,
-                                   destination: AnyView(destination), changing: changing,
-                                   shuffle: shuffle, immersiveTop: immersiveTop)
+                    HomeHeroBanner(items: items, immersiveTop: immersiveTop)
                 } else if row.id == .continuing {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: 12) {
@@ -349,14 +311,18 @@ private struct HomeFilms: View {
     }
 
     private func load() async {
-        guard needsQuery else { return }
         failure = nil
+        guard needsQuery else { return }
         do {
             let films: [Film]
             if let store = session.client.emby {
                 let libraries = await store.selectedLibraries()
                 let name = libraries.first { $0.id == row.libraryID }?.name
-                films = try await store.homeFilms(row, seed: seed)
+                if row.id == .hero && heroMode == "random" {
+                    films = try await store.randomHeroFilms(row, seed: heroSeed)
+                } else {
+                    films = try await store.homeFilms(row, seed: seed)
+                }
                 try Task.checkCancellation()
                 libraryName = name
             } else {
@@ -370,7 +336,9 @@ private struct HomeFilms: View {
                 }
             }
             try Task.checkCancellation()
-            queried = row.preview(films)
+            queried = row.id == .hero && heroMode == "random"
+                ? CatalogPresentation.randomHero(films, seed: heroSeed)
+                : row.preview(films)
         } catch {
             if !Task.isCancelled { failure = readableError(error) }
         }

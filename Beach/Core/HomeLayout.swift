@@ -2,13 +2,11 @@ import Foundation
 
 struct HomeLayout: Codable, Equatable {
     enum Slot: String, Codable, CaseIterable {
-        case hero, search, shortcuts, continuing, recent, walls, recommended
+        case hero, continuing, recent, walls, recommended
 
         var title: String {
             switch self {
             case .hero: "滚动海报"
-            case .search: "搜索"
-            case .shortcuts: "快捷入口"
             case .continuing: "横向影片"
             case .recent: "海报预览"
             case .walls: "演员与片商"
@@ -125,6 +123,57 @@ struct HomeLayout: Codable, Equatable {
     var rows = Slot.allCases.map(Row.init)
     var visible: [Row] { rows.filter(\.visible) }
 
+    init() {}
+
+    private struct DecodedRow: Decodable {
+        let id: String
+        let visible: Bool
+        let source: Source?
+        let sort: Sort
+        let libraryID: String
+
+        enum CodingKeys: String, CodingKey {
+            case id, visible, source, sort, libraryID
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decode(String.self, forKey: .id)
+            if id == "search" || id == "shortcuts" {
+                visible = true
+                source = nil
+                sort = .original
+                libraryID = ""
+                return
+            }
+            visible = try container.decodeIfPresent(Bool.self, forKey: .visible) ?? true
+            source = try container.decodeIfPresent(Source.self, forKey: .source)
+            sort = try container.decodeIfPresent(Sort.self, forKey: .sort) ?? .original
+            libraryID = try container.decodeIfPresent(String.self, forKey: .libraryID) ?? ""
+        }
+
+        func row() throws -> Row? {
+            if id == "search" || id == "shortcuts" { return nil }
+            guard let slot = Slot(rawValue: id) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Unknown home slot: \(id)"))
+            }
+            var result = Row(slot)
+            result.visible = visible
+            result.source = source ?? result.source
+            result.sort = sort
+            result.libraryID = libraryID
+            return result
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case rows }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decoded = try container.decode([DecodedRow].self, forKey: .rows)
+        rows = try decoded.compactMap { try $0.row() }
+    }
+
     mutating func move(_ id: Slot, by amount: Int) {
         guard let index = rows.firstIndex(where: { $0.id == id }),
               rows.indices.contains(index + amount) else { return }
@@ -159,6 +208,17 @@ struct HomeLayout: Codable, Equatable {
 extension EmbyStore {
     // Filter the full local index before imposing the shelf limit. A merged
     // card may belong to more than one selected library.
+    func randomHeroFilms(_ row: HomeLayout.Row, seed: Int) throws -> [Film] {
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        if row.usesLibrary && !selectedLibraries().contains(where: { $0.id == row.libraryID }) {
+            throw BeachError("媒体库已不可用，请在编辑首页中重新选择。")
+        }
+        let matching = filter(["scope": "all", "library": row.libraryID,
+                               "sort": "recent", "ascending": "0", "offset": "0",
+                               "limit": "\(max(cards.count, 1))"])
+        return CatalogPresentation.randomHero(matching, seed: seed)
+    }
+
     func homeFilms(_ row: HomeLayout.Row, seed: Int) throws -> [Film] {
         guard !erased, !Task.isCancelled else { throw CancellationError() }
         if row.usesLibrary && !selectedLibraries().contains(where: { $0.id == row.libraryID }) {
