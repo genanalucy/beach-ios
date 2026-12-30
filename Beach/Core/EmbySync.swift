@@ -471,10 +471,11 @@ extension EmbyStore {
                     if change.field == "favorite" ? changes.favorite : changes.playback { continue }
                 } else if change.field == "favorite" {
                     remote = favoriteRead(remote, item: change.item, current: current, echo: echo)
-                } else if change.field == "progress", let stop = change.previousStop,
-                          conflictsWithReport(current, baseline: change.before, report: stop) {
-                    // A failed stop skipped recheckReport. A detail may already
-                    // have observed a conflict before this retry read an old echo.
+                }
+                // A failed stop skipped recheckReport. Protect the observed
+                // conflict even if a detail changed only the favorite during GET.
+                if change.field == "progress", let stop = change.previousStop,
+                   conflictsWithReport(current, baseline: change.before, report: stop) {
                     remote = preservingConflict(remote, observed: current, baseline: change.before, report: stop)
                 }
                 // A replica still showing the cleared stop cannot settle a new

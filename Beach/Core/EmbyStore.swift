@@ -717,7 +717,7 @@ actor EmbyStore {
                     // A later library may fail. Protect an active player as soon as
                     // we see a conflict without publishing an incomplete catalog.
                     let observed = observedPlaybackItems
-                    let stops = observed.isEmpty ? [:] : pendingStops
+                    let stops = pendingStops
                     for read in page.items {
                         var movie = read.movie
                         guard seen.insert(movie.id).inserted else { continue }
@@ -728,11 +728,16 @@ actor EmbyStore {
                         if !read.hasFavorite {
                             movie.user.favorite = previous?.favorite ?? indexedUser(movie.id)?.favorite ?? false
                         }
-                        if since == nil, !conflicts.isEmpty, let conflict = conflicts[movie.id],
-                           observed.contains(movie.id), indexChanges?[movie.id]?.playback != true,
+                        // Even after a failed stop leaves reportReads, another
+                        // library can echo the position before a rewind to zero.
+                        let stop = stops[movie.id]?.previousStop
+                        let rewinding = stop?.position == 0
+                        let watching = rewinding || observed.contains(movie.id)
+                        if watching, since == nil || rewinding, let conflict = conflicts[movie.id],
+                           indexChanges?[movie.id]?.playback != true,
                            let baseline = indexedUser(movie.id) {
                             movie.user = preservingConflict(movie.user, observed: previous ?? conflict, baseline: baseline,
-                                                            report: stops[movie.id]?.previousStop)
+                                                            report: stop)
                         }
                         // The next library can echo playback from before this clear.
                         // Keep the comparison local until every page has succeeded.
@@ -754,11 +759,12 @@ actor EmbyStore {
                             movie.user = previous
                             movie.user.favorite = favorite
                         }
-                        if observed.contains(movie.id), movie.user.hasHistory || movie.user.hasOnlyPlaybackDate ||
+                        if watching, movie.user.hasHistory || movie.user.hasOnlyPlaybackDate ||
                             movie.user.playCountMissing != true {
                             let user = catalogUser(movie.user, item: movie.id, cleared: clears[movie.id], stops: stops)
-                            if since != nil, user.hasHistory || user.clearsPlayback,
-                               let baseline = indexedUser(movie.id), !baseline.matchesStop(user),
+                            if since != nil || rewinding, user.hasHistory || user.clearsPlayback,
+                               let baseline = indexedUser(movie.id),
+                               !baseline.matchesStop(user) || (rewinding && hasOlderPlaybackDate(baseline, than: user)),
                                conflicts[movie.id].map({ !hasOlderPlaybackDate(user, than: $0) }) ?? true {
                                 conflicts[movie.id] = user
                             }
