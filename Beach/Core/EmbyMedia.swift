@@ -301,9 +301,12 @@ extension EmbyStore {
     }
 
     func picture(_ id: Int, index: Int, sourceID: String? = nil) async throws -> Data {
+        try checkMediaAccess()
         guard let source = cards[id]?.playbackSources.first(where: { $0.id == sourceID }) ?? primary(id)
         else { throw BeachError("图片不可用") }
-        return try await api.backdrop(id: source.itemID, index: index)
+        let data = try await api.backdrop(id: source.itemID, index: index)
+        try checkMediaAccess()
+        return data
     }
 
     func assistant(_ fields: [String:Any], body: Data?) async throws -> Data {
