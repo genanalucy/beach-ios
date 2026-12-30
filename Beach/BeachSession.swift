@@ -71,12 +71,13 @@ final class BeachSession {
     func setHidden(_ hidden: Bool, film: Film) async {
         do {
             try await client.setHidden(hidden, id: film.id)
+            guard !erased, !Task.isCancelled else { return }
             recommendationChange = RecommendationChange(id: film.id, hidden: hidden)
             if hidden {
                 home?.recommended.removeAll { $0.id == film.id }
                 if let home { await cache.writeHome(home) }
             } else { await refresh() }
-        } catch { notice = readableError(error) }
+        } catch { if !erased, !Task.isCancelled { notice = readableError(error) } }
     }
     private var playlistIDs: [Int: Int] = [:]
 
@@ -383,23 +384,36 @@ final class BeachSession {
         guard !requestingLists else { return }
         requestingLists = true
         defer { requestingLists = false }
-        playlists = await queue.playlists()
-        playlists = try await queue.refreshPlaylists(using: client)
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        let cached = await queue.playlists()
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        playlists = cached
+        let fresh = try await queue.refreshPlaylists(using: client)
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        playlists = fresh
     }
 
     func save(_ playlist: BeachPlaylist, delete: Bool = false) async throws {
-        playlists = try await queue.savePlaylist(playlist, delete: delete)
-        Task { await synchronize() }
+        let fresh = try await queue.savePlaylist(playlist, delete: delete)
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        playlists = fresh
+        Task { [weak self] in
+            guard let self, !self.erased else { return }
+            await self.synchronize()
+        }
     }
 
     func refreshFollows() async throws {
-        following = try await client.following()
+        let fresh = try await client.following()
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        following = fresh
     }
 
     func toggleFollow(_ kind: String, _ name: String) async throws {
         guard let following else { return }
         let followed = following.items.contains { $0.kind == kind && $0.name == name }
         try await client.follow(kind: kind, name: name, following: !followed)
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
         try await refreshFollows()
     }
 
