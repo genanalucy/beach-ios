@@ -289,15 +289,26 @@ struct EmbyClient {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            DiagnosticLog.shared.record(.error, module: .emby, message: "request failed path=/emby/\(path)")
+            throw error
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         switch status {
         case 200...299: return data
-        case 300...399: throw BeachError("请填写 Emby 最终地址，已拒绝带凭据跳转。", status: status)
-        case 401: throw BeachError(account.token.isEmpty ? "Emby 账号或密码错误。" : "Emby 登录已失效，请重新登录。", status: status)
-        case 403: throw BeachError("当前 Emby 账号没有访问权限。", status: status)
-        case 404: throw BeachError("Emby 未找到对应的资源。", status: status)
-        default: throw BeachError("Emby 请求失败（HTTP \(status)）。", status: status)
+        default:
+            DiagnosticLog.shared.record(.error, module: .emby, message: "request failed path=/emby/\(path)")
+            switch status {
+            case 300...399: throw BeachError("请填写 Emby 最终地址，已拒绝带凭据跳转。", status: status)
+            case 401: throw BeachError(account.token.isEmpty ? "Emby 账号或密码错误。" : "Emby 登录已失效，请重新登录。", status: status)
+            case 403: throw BeachError("当前 Emby 账号没有访问权限。", status: status)
+            case 404: throw BeachError("Emby 未找到对应的资源。", status: status)
+            default: throw BeachError("Emby 请求失败（HTTP \(status)）。", status: status)
+            }
         }
     }
 

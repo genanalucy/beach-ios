@@ -33,12 +33,12 @@ enum FeedbackArchive {
     }
 
     static func export(report: String, media: [URL], source: URL, destination: URL,
-                       compress: (URL) throws -> Data = zip) throws -> URL {
-        try package(report: report, media: media, source: source, destination: destination, compress: compress).url
+                       diagnosticLog: Data? = nil, compress: (URL) throws -> Data = zip) throws -> URL {
+        try package(report: report, media: media, source: source, destination: destination, diagnosticLog: diagnosticLog, compress: compress).url
     }
 
     static func package(report: String, media: [URL], source: URL, destination: URL,
-                        compress: (URL) throws -> Data = zip) throws -> Package {
+                        diagnosticLog: Data? = nil, compress: (URL) throws -> Data = zip) throws -> Package {
         try Task.checkCancellation()
         guard media.count <= mediaCountLimit else { throw BeachError("最多可添加 5 个附件。") }
         guard report.utf8.count <= 25_000_000 else { throw BeachError("反馈内容过长，请精简后重试。") }
@@ -49,6 +49,13 @@ enum FeedbackArchive {
         defer { try? files.removeItem(at: temp) }
         try files.createDirectory(at: package, withIntermediateDirectories: true)
         try report.write(to: package.appendingPathComponent("Feedback.txt"), atomically: true, encoding: .utf8)
+        let rawLog = diagnosticLog ?? DiagnosticLog.shared.exportData()
+        if !rawLog.isEmpty, let decoded = String(data: rawLog, encoding: .utf8) {
+            let safe = DiagnosticLog.sanitize(decoded)
+            if !safe.isEmpty {
+                try Data(safe.utf8).write(to: package.appendingPathComponent("diagnostics.log"), options: .atomic)
+            }
+        }
 
         var remaining = mediaByteLimit
         for (index, item) in media.enumerated() {

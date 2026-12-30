@@ -100,9 +100,11 @@ struct FeedbackRelay {
         do {
             (status, result) = try await send(request, data)
         } catch {
+            DiagnosticLog.shared.record(.error, module: .feedback, message: "feedback request failed path=/\(path)")
             throw BeachError("未收到反馈服务的确认，请保持内容不变，稍后重试。")
         }
         guard status == 200 || status == 201 || (uploading && status == 204) else {
+            DiagnosticLog.shared.record(.error, module: .feedback, message: "feedback HTTP failure path=/\(path) status=\(status)")
             if status == 429 { throw BeachError("提交过于频繁，请稍后再试。", status: status) }
             if status == 409 { throw BeachError("这次提交尚未确认，请稍后重试或查看「我的反馈」。", status: status) }
             if let message = try? JSONDecoder().decode(Failure.self, from: result).error,
@@ -111,6 +113,7 @@ struct FeedbackRelay {
             }
             throw BeachError("反馈服务暂时不可用，请稍后重试。", status: status)
         }
+        DiagnosticLog.shared.record(module: .feedback, message: "feedback success path=/\(path)")
         return result
     }
 

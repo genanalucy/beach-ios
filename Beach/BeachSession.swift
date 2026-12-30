@@ -152,8 +152,10 @@ final class BeachSession {
                 indexingEmby = true
                 indexing = Task { [weak self] in
                     defer { self?.indexing = nil; self?.indexingEmby = false }
+                    DiagnosticLog.shared.record(module: .emby, message: "index start")
                     do {
                         let changed = try await store.refreshIndex(force:false)
+                        DiagnosticLog.shared.record(module: .emby, message: "index complete")
                         if changed, let self, !Task.isCancelled {
                             self.selections.removeAll()
                             self.selectionGroups.removeAll()
@@ -162,6 +164,7 @@ final class BeachSession {
                             await self.replaceHome()
                         }
                     } catch {
+                        DiagnosticLog.shared.record(.error, module: .emby, message: "index failed")
                         if !Task.isCancelled && !(error is CancellationError) { self?.homeError = readableError(error) }
                     }
                 }
@@ -325,6 +328,7 @@ final class BeachSession {
                     guard !erased, !Task.isCancelled else { return }
                     if before > 0 { syncError = nil }
                 } catch {
+                    DiagnosticLog.shared.record(.error, module: .sync, message: "Emby sync failed")
                     if !erased, !Task.isCancelled, !(error is CancellationError) {
                         syncError = readableError(error)
                     }
@@ -389,6 +393,7 @@ final class BeachSession {
                 playlists = refreshedPlaylists
                 syncError = result.errorMessage
             } catch {
+                DiagnosticLog.shared.record(.error, module: .sync, message: "sync failed")
                 guard !erased, !Task.isCancelled else { return }
                 pending = await queue.count
                 if !erased, !Task.isCancelled, !(error is CancellationError) {

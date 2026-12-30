@@ -15,6 +15,10 @@ struct FeedbackCenter: View {
                     row("我的反馈", icon: "bubble.left.and.bubble.right", count: history.unreadCount)
                 }
                 Divider()
+                NavigationLink { DiagnosticLogView() } label: {
+                    row("运行日志", icon: "doc.text.magnifyingglass", subtitle: "查看或导出脱敏运行记录")
+                }
+                Divider()
                 Toggle(isOn: $screenshotEnabled) {
                     Label("截屏后显示反馈入口", systemImage: "camera.viewfinder")
                 }
@@ -50,6 +54,25 @@ struct FeedbackCenter: View {
         .padding(.vertical, 10)
         .frame(minHeight: 58)
         .contentShape(Rectangle())
+    }
+}
+
+struct DiagnosticLogView: View {
+    @State private var onlyErrors = false
+    @State private var refreshID = UUID()
+    private var text: String { DiagnosticLog.shared.entries(onlyErrors: onlyErrors).map(\.line).joined(separator: "\n") }
+    var body: some View {
+        VStack(spacing: 12) {
+            Picker("筛选", selection: $onlyErrors) { Text("全部").tag(false); Text("仅错误").tag(true) }.pickerStyle(.segmented)
+            ScrollView { Text(text.isEmpty ? "暂无运行日志" : text).font(.system(.footnote, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
+                .id(refreshID).padding(12).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+            HStack {
+                Button { UIPasteboard.general.string = text } label: { Label("复制", systemImage: "doc.on.doc") }
+                ShareLink(item: text) { Label("分享", systemImage: "square.and.arrow.up") }.disabled(text.isEmpty)
+                Spacer()
+                Button(role: .destructive) { DiagnosticLog.shared.clear(); refreshID = UUID() } label: { Label("清空", systemImage: "trash") }
+            }.buttonStyle(.bordered)
+        }.padding(16).navigationTitle("运行日志").feedbackPage()
     }
 }
 
