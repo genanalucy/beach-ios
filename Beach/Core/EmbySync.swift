@@ -181,6 +181,7 @@ extension EmbyStore {
                 $0.item == sample.item && $0.field == "progress"
             }) {
                 local.pending[index].previousStop = sample.target
+                local.pending[index].stopDelivered = nil
                 if local.pending[index].nonce != nonce || sample.target.position == 0 { try saveLocal() }
             }
             let initial = indexedUser(source.itemID)
@@ -188,6 +189,10 @@ extension EmbyStore {
             defer { reportReads[nonce] = nil }
             try await api.report(id:source.itemID,sourceID:source.mediaID,playback:playback,
                                  position:position,paused:true,event:.stop)
+            if let sample, let index = local.pending.firstIndex(where: { $0.nonce == sample.nonce }) {
+                local.pending[index].stopDelivered = true
+                try saveLocal()
+            }
             guard !erased, let sample else { return }
             let checked = try await recheckReport(sample, initial: initial)
             if let checked, checked.conflict { return }
@@ -302,6 +307,7 @@ extension EmbyStore {
             local.pending.append(SourceEdit(item:source.itemID,source:source.mediaID,field:field,
                                             before:previous?.before ?? before,target:next,playback:playback,
                                             previousStop:field == "progress" ? previous?.previousStop : nil,
+                                            stopDelivered:field == "progress" ? previous?.stopDelivered : nil,
                                             stopConflict:field == "progress" ? previous?.stopConflict : nil,
                                             previousStart:field == "progress" ? previous?.previousStart : nil,
                                             previousProgress:field == "progress" ? previous?.previousProgress : nil,
@@ -516,6 +522,11 @@ extension EmbyStore {
             // from the old baseline. Only the exact baseline can still match.
             case "progress" where change.previousStop?.position == 0 && !remote.matchesStop(change.before):
                 collision = true
+            case "progress" where change.stopDelivered == true && remote.matchesStop(change.before):
+                // The report already reached Emby. A stale replica can still
+                // show the old position during this reconnect, so settle the
+                // local stop without sending a second Stopped request.
+                collision = false
             default: collision = !samePlaybackDate(remote.lastPlayed, change.before.lastPlayed) ||
                 !remote.matchesPosition(change.before.position) || remote.played != change.before.played ||
                 (change.isManualPlaybackEdit && remote.playCountMissing != true &&
@@ -544,9 +555,13 @@ extension EmbyStore {
                         defer { progressReport = nil }
                         if try await task.value { conflicts += 1 }
                         continue
-                    } else {
+                    } else if change.stopDelivered != true {
                         try await api.report(id:change.item,sourceID:change.source,playback:playback ?? .local(),
                             position:change.target.position,paused:true,event:.stop)
+                        if let index = local.pending.firstIndex(where: { $0.nonce == change.nonce }) {
+                            local.pending[index].stopDelivered = true
+                            try saveLocal()
+                        }
                         guard !erased else { throw CancellationError() }
                         try Task.checkCancellation()
                         if let checked = try await recheckReport(change, initial: initial) {
@@ -565,6 +580,7 @@ extension EmbyStore {
                 }) {
                     local.pending[next].before = remote
                     local.pending[next].previousStop = nil
+                    local.pending[next].stopDelivered = nil
                     local.pending[next].stopConflict = nil
                     local.pending[next].previousStart = nil
                     local.pending[next].previousProgress = nil
@@ -747,6 +763,7 @@ extension EmbyStore {
                 local.pending[index].previousStart = nil
                 local.pending[index].previousProgress = nil
                 local.pending[index].previousStop = nil
+                local.pending[index].stopDelivered = nil
                 local.pending[index].stopConflict = nil
                 local.pending[index].followsConfirmedStop = nil
             }
