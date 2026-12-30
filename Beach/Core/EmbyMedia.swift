@@ -21,6 +21,26 @@ extension EmbyMovie {
             sources[i] = updated
         }
     }
+
+    // PlaybackInfo is the authoritative set for an explicit source lookup.
+    // Preserve metadata already known for surviving versions while dropping
+    // versions that Emby has withdrawn.
+    mutating func replaceSources(_ versions: [EmbySource]) {
+        let previous = sources
+        sources = versions.map { version in
+            guard let old = previous.first(where: { $0.id == version.id }) else { return version }
+            var updated = version
+            updated.name = version.name ?? old.name
+            updated.path = version.path ?? old.path
+            updated.container = version.container ?? old.container
+            updated.width = version.width ?? old.width
+            updated.height = version.height ?? old.height
+            updated.bitrate = version.bitrate ?? old.bitrate
+            updated.duration = version.duration ?? old.duration
+            updated.isRemote = version.isRemote || old.isRemote
+            return updated
+        }
+    }
 }
 
 extension EmbyStore {
@@ -269,7 +289,10 @@ extension EmbyStore {
         guard epoch == generation, let index = groups[id]?.firstIndex(where: { $0.movie.id == item }) else {
             throw CancellationError()
         }
-        groups[id]?[index].movie.includeSources(info.sources)
+        groups[id]?[index].movie.replaceSources(info.sources)
+        guard !groups[id]![index].movie.sources.isEmpty else {
+            throw BeachError("当前 Emby 没有可用片源。")
+        }
         project(id)
         guard let film = cards[id] else { throw BeachError("影片不可用") }
         return film

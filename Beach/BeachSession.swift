@@ -93,6 +93,7 @@ final class BeachSession {
     var indexingEmby = false
     private var selections: [Int:Film] = [:]
     private var selectionGroups: [String:Int] = [:]
+    private var selectionRevision = 0
     private var requestingLists = false
     private var syncAgain = false
     private(set) var erased = false
@@ -182,7 +183,9 @@ final class BeachSession {
                       current.playbackSources.contains(where: { $0.itemID == source.itemID }) else { return film }
                 return film.displayingEmby(current)
             }
-            return film.displayingEmby(corrections[film.id] ?? selections[film.id])
+            let group = film.playbackSources.compactMap { selectionGroups[$0.itemID] }.first
+            let id = group ?? film.id
+            return film.displayingEmby(corrections[id] ?? selections[id] ?? corrections[film.id] ?? selections[film.id])
         }
         var item = corrections[film.id] ?? film
         item.state = homeStates[film.id]?.merging(film.state) ?? film.state
@@ -191,6 +194,7 @@ final class BeachSession {
     }
 
     private func rememberSelection(_ film: Film) {
+        selectionRevision += 1
         corrections[film.id] = nil
         selections[film.id] = film
         for source in film.playbackSources {
@@ -598,9 +602,11 @@ final class BeachSession {
     // retired card ID.
     func discoverSources(for film: Film) async throws {
         let current = displayed(film)
+        let requestRevision = selectionRevision
         guard !erased, let store = client.emby else { throw CancellationError() }
         let updated = try await store.discoverSources(for: current.id)
-        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        guard !erased, !Task.isCancelled, requestRevision == selectionRevision,
+              displayed(film).id == current.id else { throw CancellationError() }
         rememberSelection(updated)
     }
 
