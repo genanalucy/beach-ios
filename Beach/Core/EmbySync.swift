@@ -442,8 +442,12 @@ extension EmbyStore {
             let verify = !live || (unconfirmedCheckins.contains(key) && queuedStarts[key]?.confirmedStop != true)
             if verify {
                 do {
+                    // A recorded conflict already rules out retrying this zero stop.
+                    // A favorite-only read can be merged with that observation below.
+                    let displacedStop = change.field == "progress" && change.previousStop?.position == 0 &&
+                        change.stopConflict != nil
                     remote = try await api.userData(id: change.item, fallbackFavorite: initial?.favorite ?? change.before.favorite,
-                                                    verifying: change.field == "favorite" ? nil : change.before)
+                                                    verifying: change.field == "favorite" || displacedStop ? nil : change.before)
                 } catch let missing as EmbyClient.IncompleteRead {
                     guard !erased else { throw CancellationError() }
                     try Task.checkCancellation()
