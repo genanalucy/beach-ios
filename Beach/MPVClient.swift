@@ -92,6 +92,15 @@ public final class MPVClient: @unchecked Sendable {
         }
     }
 
+    public func setSpeed(_ rate: Double) {
+        guard rate.isFinite, rate > 0 else { return }
+        queue.async { [self] in
+            guard let handle else { return }
+            var value = rate
+            mpv_set_property_async(handle, 0, "speed", MPV_FORMAT_DOUBLE, &value)
+        }
+    }
+
     public func seek(_ seconds: Double, keyframes: Bool = false) {
         guard seconds.isFinite else { return }
         queue.async { [self] in pendingSeek = (max(0, seconds), keyframes) }

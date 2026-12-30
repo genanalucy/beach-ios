@@ -137,7 +137,7 @@ struct PlayerView: View {
 
     private func screen(_ size: CGSize, zoom: CGFloat) -> some View {
         ForEach(surfaces, id: \.self) { engine in
-            VideoSurface(player: engine)
+            VideoSurface(player: engine, size: size)
                 .frame(width: size.width, height: size.height)
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
                 .scaleEffect(zoom)
@@ -177,7 +177,13 @@ struct PlayerView: View {
                 }
                 .frame(width: size.width, height: size.height)
                 .clipped()
-                .onChange(of: size, initial: true) { _, size in videoViewport = size }
+                .onChange(of: size, initial: true) { _, size in
+                    videoViewport = size
+                    playback.player.mpv?.refreshSurface()
+                    DispatchQueue.main.async {
+                        playback.player.mpv?.refreshSurface()
+                    }
+                }
                 .onChange(of: wide) { _, _ in
                     customScale = nil
                     translation = .zero
@@ -695,6 +701,12 @@ struct PlayerView: View {
                 reveal()
             }
             updateIdleTimer()
+            playback.player.mpv?.refreshSurface()
+            if mode == .fullScreen || mode == .floating {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    playback.player.mpv?.refreshSurface()
+                }
+            }
         }
         .onChange(of: playback.playing) { _, playing in
             if playing && stowed { playback.pause() }
@@ -856,14 +868,14 @@ struct PlayerView: View {
     private func hold(_ down: Bool, _ x: CGFloat) {
         if down {
             guard !locked, playback.playing, !boosting else { return }
-            boosting = true
             let target = Float(x < 0.5 ? gestures.leftRate : gestures.rightRate)
             playback.setRate(target)
+            boosting = true
             notify("forward.fill", "\(target.formatted())×")
             if gestures.holdHaptic { haptic += 1 }
         } else if boosting {
-            boosting = false
             playback.setRate(playback.speed)
+            boosting = false
             feedback = nil
             controlTimer.restart()
         }
@@ -1477,22 +1489,50 @@ struct PlayerView: View {
 
 private struct VideoSurface: UIViewRepresentable {
     @ObservedObject var player: PlaybackEngine
+    let size: CGSize
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
+    private final class VideoHostView: UIView {
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            for child in subviews {
+                if child.frame != bounds { child.frame = bounds }
+                (child as? MPVSurface)?.updateDrawable()
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> VideoHostView {
+        let view = VideoHostView()
         view.clipsToBounds = true
         player.vlc?.drawable = view
         return view
     }
 
-    func updateUIView(_ view: UIView, context: Context) {
+    func updateUIView(_ view: VideoHostView, context: Context) {
+        if player.kernel == .vlc {
+            player.vlc?.drawable = view
+            return
+        }
         guard player.kernel == .mpv else { return }
         let video = player.mpv?.view
         for child in view.subviews where child !== video { child.removeFromSuperview() }
-        guard let video, video.superview !== view else { return }
-        video.frame = view.bounds
-        video.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.addSubview(video)
+        if let video {
+            if video.superview !== view {
+                video.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                view.addSubview(video)
+            }
+            let target = view.bounds.width > 1 && view.bounds.height > 1 ? view.bounds : CGRect(origin: .zero, size: size)
+            if video.frame != target { video.frame = target }
+            (video as? MPVSurface)?.updateDrawable()
+            if view.bounds.size != size {
+                view.setNeedsLayout()
+                Task { @MainActor [weak view, weak video] in
+                    guard let view, let video, video.superview === view else { return }
+                    if video.frame != view.bounds { video.frame = view.bounds }
+                    (video as? MPVSurface)?.updateDrawable()
+                }
+            }
+        }
     }
 }
 
@@ -1633,6 +1673,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         resume = start
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .moviePlayback)
+        try? session.setPreferredIOBufferDuration(0.015)
         try? session.setActive(true)
         player.open(url, direct: direct, cacheMS: cacheMS, muted: false)
         observeEngine()

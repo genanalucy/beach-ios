@@ -27,8 +27,9 @@ final class MPVPlayback {
             "config": "no", "idle": "yes", "keep-open": "yes", "vo": "gpu-next",
             "gpu-api": "vulkan", "gpu-context": "moltenvk", "hwdec": software ? "no" : "videotoolbox",
             // AVFoundation queues seconds of audio at the old speed (mpv #14483).
-            // Use pull-based AudioUnit and keep our non-mixing playback session.
+            // Keep scaletempo2 mounted for hitch-free speed changes, and limit queued old-speed audio.
             "ao": "audiounit,avfoundation", "audio-exclusive": "yes",
+            "af": "scaletempo2", "audio-buffer": "0.05",
             "input-default-bindings": "no", "tls-verify": "yes",
             "cache": "yes", "cache-secs": String(max(0.3, Double(cacheMS) / 1000)),
             "demuxer-max-bytes": "32MiB", "demuxer-max-back-bytes": "8MiB",
@@ -56,7 +57,10 @@ final class MPVPlayback {
     var codec: String? { state.codec }
     var bitrate: Int? { state.bitrate }
     var rate: Float = 1 {
-        didSet { if started { client.set("speed", String(rate)) } }
+        didSet {
+            guard rate != oldValue else { return }
+            if started { client.setSpeed(Double(rate)) }
+        }
     }
     var muted: Bool {
         didSet { if started { client.set("mute", muted ? "yes" : "no") } }
@@ -149,6 +153,14 @@ final class MPVPlayback {
         backgrounded = false
         guard started else { start(); return }
         client.set("vid", "auto")
+    }
+
+    func refreshSurface() {
+        surface.updateDrawable()
+        if started && !stopped && !backgrounded {
+            surface.setNeedsLayout()
+            surface.layoutIfNeeded()
+        }
     }
 
     func togglePiP(onStop: @escaping () -> Void, onError: @escaping () -> Void) {

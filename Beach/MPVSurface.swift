@@ -14,6 +14,18 @@ final class MPVSurface: UIView {
 
     required init?(coder: NSCoder) { nil }
 
+    override var frame: CGRect {
+        didSet {
+            if frame.size != oldValue.size || frame.origin != oldValue.origin { updateDrawable() }
+        }
+    }
+
+    override var bounds: CGRect {
+        didSet {
+            if bounds.size != oldValue.size { updateDrawable() }
+        }
+    }
+
     func whenReady(_ start: @escaping (CAMetalLayer) -> Void) {
         pending = start
         updateDrawable()
@@ -34,18 +46,20 @@ final class MPVSurface: UIView {
     }
 
     func updateDrawable() {
-        guard let window else { return }
-        let scale = window.screen.scale
+        let scale = window?.screen.scale ?? (traitCollection.displayScale > 0 ? traitCollection.displayScale : UIScreen.main.scale)
         let size = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
-        guard size.width.isFinite, size.height.isFinite, size.width > 1, size.height > 1 else { return }
+        guard bounds.width > 1, bounds.height > 1, size.width.isFinite, size.height.isFinite,
+              size.width > 1, size.height > 1 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         metal.frame = bounds
         metal.contentsScale = scale
         if metal.drawableSize != size { metal.drawableSize = size }
         CATransaction.commit()
-        let start = pending
-        pending = nil
-        start?(metal)
+        if window != nil {
+            let start = pending
+            pending = nil
+            start?(metal)
+        }
     }
 }
