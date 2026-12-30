@@ -474,8 +474,7 @@ extension EmbyStore {
                 }
                 // A replica still showing the cleared stop cannot settle a new
                 // PlayedItems edit. Leave that edit queued and allow favorites.
-                if change.isManualPlaybackEdit, change.before.clearsPlayback,
-                   current.clearsPlayback, isStaleAfterClear(remote, item: change.item) {
+                if change.isManualPlaybackEdit, isStaleAfterClear(remote, item: change.item) {
                     deferred[change.item] = .playback
                     continue
                 }

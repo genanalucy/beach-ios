@@ -194,9 +194,19 @@ actor EmbyStore {
     }
     private var clearedPlayback: [String: ClearedPlayback] = [:]
 
+    // A seek can share the cleared stop's timestamp. Until that instant
+    // changes, independent reads can still echo the original position.
+    private func pendingClear(_ previous: ClearedPlayback?, after user: EmbyUserData) -> ClearedPlayback? {
+        guard let previous, let date = user.historyDate,
+              playbackOrder(date) == playbackOrder(previous.date),
+              validPlaybackDate(date), validPlaybackDate(previous.date),
+              user.positionTicks != previous.ticks || user.played != previous.played else { return nil }
+        return previous
+    }
+
     func rememberClear(_ user: EmbyUserData, item: String) {
         if user.hasHistory {
-            clearedPlayback[item] = nil
+            clearedPlayback[item] = pendingClear(clearedPlayback[item], after: user)
         } else if !user.hasOnlyPlaybackDate, let previous = ClearedPlayback(indexedUser(item)) {
             clearedPlayback[item] = previous
         }
@@ -338,7 +348,12 @@ actor EmbyStore {
     func preservePlayback(_ user: EmbyUserData, item: String, current: EmbyUserData,
                           explicitZero: Bool = false) -> EmbyUserData {
         if let previous = clearedPlayback[item] {
-            return afterClear(user, since: previous)
+            if !current.hasHistory { return afterClear(user, since: previous) }
+            if isStaleAfterClear(user, since: previous) {
+                var saved = current
+                saved.favorite = user.favorite
+                return saved
+            }
         }
         // A preview and another device seeking to zero can look identical.
         // Keep the known resume on screen, but verify before the next write.
@@ -611,7 +626,8 @@ actor EmbyStore {
     private func catalogUser(_ incoming: EmbyUserData, item: String, cleared: ClearedPlayback? = nil) -> EmbyUserData {
         guard let current = indexedUser(item) else { return incoming }
         let fields = indexChanges?[item]
-        if fields?.playback != true, let previous = cleared ?? clearedPlayback[item] {
+        if fields?.playback != true, cleared != nil || !current.hasHistory,
+           let previous = cleared ?? clearedPlayback[item] {
             var saved = afterClear(incoming, since: previous)
             if fields?.favorite == true { saved.favorite = current.favorite }
             return saved
@@ -623,7 +639,7 @@ actor EmbyStore {
         }
         var user = fields?.playback == true || olderPlayback(incoming, than: current) ? current : incoming
         user.favorite = fields?.favorite == true ? current.favorite : incoming.favorite
-        if !conflictedCheckins.isEmpty || viewingItems[item]?.interrupted == true {
+        if !conflictedCheckins.isEmpty || viewingItems[item]?.interrupted == true || clearedPlayback[item] != nil {
             return preservePlayback(user, item: item, current: current)
         }
         return user
@@ -689,7 +705,7 @@ actor EmbyStore {
                         // The next library can echo playback from before this clear.
                         // Keep the comparison local until every page has succeeded.
                         if movie.user.clearsPlayback {
-                            let known = clears[movie.id] ?? clearedPlayback[movie.id] ?? ClearedPlayback(indexedUser(movie.id))
+                            let known = clears[movie.id] ?? ClearedPlayback(indexedUser(movie.id)) ?? clearedPlayback[movie.id]
                             if let earlierPage = ClearedPlayback(previous),
                                known == nil || (validPlaybackDate(earlierPage.date) &&
                                    playbackOrder(earlierPage.date) > playbackOrder(known?.date)) {
@@ -786,8 +802,10 @@ actor EmbyStore {
         if !clears.isEmpty || !clearedPlayback.isEmpty {
             for row in rows {
                 let item = row.movie.id
-                if row.movie.user.hasHistory { clearedPlayback[item] = nil }
-                else if let previous = clears[item], indexChanges?[item]?.playback != true {
+                if row.movie.user.hasHistory {
+                    let previous = indexChanges?[item]?.playback == true ? nil : clears[item]
+                    clearedPlayback[item] = pendingClear(previous ?? clearedPlayback[item], after: row.movie.user)
+                } else if let previous = clears[item], indexChanges?[item]?.playback != true {
                     clearedPlayback[item] = previous
                 }
             }

@@ -1767,7 +1767,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             }
             position = entryPosition
             save()
-        } else if playing {
+        } else if playing || watch.seeks > 0 {
             pause()
         }
     }
@@ -1841,6 +1841,9 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func updateTime(_ seconds: Double) {
         guard seconds >= 0 else { return }
         if let seekStarted {
+            // Background suspension cancels queued seeks. The old decoder time
+            // cannot confirm or time out the target we restore on foreground.
+            guard backgroundPolicy != false else { return }
             if seconds != position, Date().timeIntervalSince(seekStarted) < 1.25,
                abs(position - seconds) > 2 || staleSeekPositions.contains(seconds) { return }
             self.seekStarted = nil
