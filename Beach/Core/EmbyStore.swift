@@ -385,6 +385,14 @@ actor EmbyStore {
             saved.favorite = user.favorite
             return saved
         }
+        // A second detail can echo the original position before a failed
+        // rewind is retried. Keep the conflict available across a restart.
+        if user.hasHistory, current.hasHistory, !user.matchesStop(current),
+           let pending = local.pending.first(where: { $0.item == item && $0.field == "progress" }),
+           let stop = pending.previousStop, stop.position == 0, user.matchesStop(pending.before),
+           conflictsWithReport(current, baseline: pending.before, report: stop) {
+            return preservingConflict(user, observed: current, baseline: pending.before, report: stop)
+        }
         // A stale detail response can echo the old player's position after
         // another device has already displaced it. Still accept its favorite.
         if let viewing = viewingItems[item], viewing.interrupted, let stop = viewing.stopped,

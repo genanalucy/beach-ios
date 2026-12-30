@@ -472,7 +472,7 @@ extension EmbyStore {
                 } else if change.field == "favorite" {
                     remote = favoriteRead(remote, item: change.item, current: current, echo: echo)
                 } else if change.field == "progress", let stop = change.previousStop,
-                          !current.matchesStop(change.before), !current.matchesStop(stop) {
+                          conflictsWithReport(current, baseline: change.before, report: stop) {
                     // A failed stop skipped recheckReport. A detail may already
                     // have observed a conflict before this retry read an old echo.
                     remote = preservingConflict(remote, observed: current, baseline: change.before, report: stop)
@@ -493,6 +493,10 @@ extension EmbyStore {
                 collision = false
             case "progress" where change.followsConfirmedStop == true:
                 collision = !remote.matchesStop(change.before)
+            // After a failed rewind to zero, a nearby position is not drift
+            // from the old baseline. Only the exact baseline can still match.
+            case "progress" where change.previousStop?.position == 0 && !remote.matchesStop(change.before):
+                collision = true
             default: collision = !samePlaybackDate(remote.lastPlayed, change.before.lastPlayed) ||
                 !remote.matchesPosition(change.before.position) || remote.played != change.before.played ||
                 (change.isManualPlaybackEdit && remote.playCountMissing != true &&
@@ -633,6 +637,13 @@ extension EmbyStore {
         return false
     }
 
+    // Another device can resume at the exact position we left before a
+    // rewind. Only a strictly newer valid timestamp distinguishes that read.
+    func conflictsWithReport(_ user: EmbyUserData, baseline: EmbyUserData, report: EmbyUserData) -> Bool {
+        !user.matchesStop(report) && (!user.matchesStop(baseline) ||
+            (report.position == 0 && hasOlderPlaybackDate(baseline, than: user)))
+    }
+
     // Emby returns no position with a report. Only re-read when a concurrent
     // catalog or detail response changed playback, never for a favorite alone.
     private func recheckReport(_ change: SourceEdit, initial: EmbyUserData?) async throws
@@ -648,7 +659,7 @@ extension EmbyStore {
         let changes = UserChanges(latest, replacing: current, field: nil)
         var saved = changes.playback ? latest : checked ?? reportReads[change.nonce]?.changed ?? latest
         if !changes.playback, let checked, let conflict = reportReads[change.nonce]?.changed,
-           !conflict.matchesStop(initial), !conflict.matchesStop(change.target) {
+           conflictsWithReport(conflict, baseline: initial, report: change.target) {
             saved = preservingConflict(checked, observed: conflict, baseline: initial, report: change.target)
         }
         if changes.favorite || checked == nil { saved.favorite = latest.favorite }
