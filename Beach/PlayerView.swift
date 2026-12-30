@@ -1491,7 +1491,7 @@ private struct VideoSurface: UIViewRepresentable {
     @ObservedObject var player: PlaybackEngine
     let size: CGSize
 
-    private final class VideoHostView: UIView {
+    final class VideoHostView: UIView {
         override func layoutSubviews() {
             super.layoutSubviews()
             for child in subviews {
