@@ -42,13 +42,18 @@ actor PlaybackLinks {
         clear()
     }
 
-    // Emby already returned the playback info. Reuse a completed link, but
-    // don't block on speculative work when we can resolve from that response.
-    func readyForPlayback(_ id: Int, sourceID: String, replacingPending: Bool = false) throws -> URL? {
+    func preloadNonce(_ id: Int, sourceID: String) throws -> UUID? {
         guard !invalidated, !Task.isCancelled else { throw CancellationError() }
         guard let entry = current, entry.preload, entry.id == id, entry.sourceID == sourceID else { return nil }
-        if replacingPending, entry.ready == nil, !hasPlayer { clear() }
-        return entry.ready
+        return entry.nonce
+    }
+
+    // A late playback response must not evict a newer preload of the same version.
+    func validatePreload(_ nonce: UUID?, against active: URL?) throws {
+        guard !invalidated, !Task.isCancelled else { throw CancellationError() }
+        guard let nonce, let entry = current, entry.nonce == nonce else { return }
+        if let active, entry.ready == active { return }
+        clear()
     }
 
     func resolve(_ id: Int, sourceID: String? = nil, preload: Bool = false,

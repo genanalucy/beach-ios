@@ -108,26 +108,23 @@ extension EmbyStore {
             try checkMediaAccess(for: source)
             return stream
         }
-        let info = try await mediaRequest { try await $0.playbackInfo(id: source.itemID, sourceID: source.mediaID) }
-        try checkMediaAccess(for: source)
-        guard let selected = info.sources.first(where: { $0.id == source.mediaID }), !selected.requiresHeaders
-        else { throw BeachError("该片源需要通过 Emby 播放。") }
-        let url: URL
-        if let warmed = try await links?.readyForPlayback(filmID, sourceID: source.id) {
-            url = warmed
-        } else {
-            do {
-                let resolved = try await directURL(for: source, info: info)
-                // A redirect may have completed alongside the preload.
-                url = try await links?.readyForPlayback(filmID, sourceID: source.id, replacingPending: true) ?? resolved
-            } catch {
-                guard !erased, !Task.isCancelled, !(error is CancellationError),
-                      let warmed = await links?.warmed(filmID, sourceID: source.id) else { throw error }
-                url = warmed
-            }
+        let preload = try await links?.preloadNonce(filmID, sourceID: source.id)
+        let stream: EmbyStream
+        do {
+            try checkMediaAccess(for: source)
+            let info = try await mediaRequest { try await $0.playbackInfo(id: source.itemID, sourceID: source.mediaID) }
+            guard let selected = info.sources.first(where: { $0.id == source.mediaID }), !selected.requiresHeaders
+            else { throw BeachError("该片源需要通过 Emby 播放。") }
+            // A stable version ID can point to a newly signed URL or a new redirect target.
+            let url = try await directURL(for: source, info: info)
+            stream = EmbyStream(url: url, route: .direct, sessionID: info.sessionID)
+        } catch {
+            try await links?.validatePreload(preload, against: nil)
+            throw error
         }
+        try await links?.validatePreload(preload, against: stream.url)
         try checkMediaAccess(for: source)
-        return EmbyStream(url: url, route: .direct, sessionID: info.sessionID)
+        return stream
     }
 
     private func cancelWaiter(_ id: UUID) {
