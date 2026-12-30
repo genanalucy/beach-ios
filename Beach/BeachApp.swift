@@ -19,7 +19,7 @@ struct BeachApp: App {
         WindowGroup {
             RootView()
                 .modifier(ScreenshotFeedbackPrompt())
-                .preferredColorScheme(appearance == .black ? .dark : nil)
+                .preferredColorScheme(appearance.preferredColorScheme)
                 .tint(Color.beachAccent)
         }
     }

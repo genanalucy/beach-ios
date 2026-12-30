@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct HomeHeroBanner: View {
     @Environment(BeachSession.self) private var session
@@ -12,7 +13,19 @@ struct HomeHeroBanner: View {
     let destination: AnyView
     let changing: Bool
     let shuffle: () async -> Void
+    var immersiveTop = false
     @State private var currentIndex = 0
+
+    private var topSafeInset: CGFloat {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })?
+            .keyWindow?.safeAreaInsets.top
+        ?? UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?.keyWindow?.safeAreaInsets.top
+        ?? 54
+    }
 
     var body: some View {
         let bg = style.base(scheme)
@@ -26,25 +39,27 @@ struct HomeHeroBanner: View {
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
-            .aspectRatio(0.82, contentMode: .fit)
-            .frame(maxWidth: .infinity, maxHeight: 500)
+            .aspectRatio(immersiveTop ? 0.65 : 0.82, contentMode: .fit)
+            .frame(maxWidth: .infinity, maxHeight: immersiveTop ? 620 : 500)
             .overlay {
                 LinearGradient(stops: [
-                    .init(color: .black.opacity(0.24), location: 0), .init(color: .clear, location: 0.18),
-                    .init(color: .clear, location: 0.46), .init(color: bg.opacity(0.58), location: 0.68),
-                    .init(color: bg.opacity(0.93), location: 0.85), .init(color: bg, location: 1)
+                    .init(color: .black.opacity(immersiveTop ? 0.44 : 0.24), location: 0),
+                    .init(color: .black.opacity(immersiveTop ? 0.16 : 0.0), location: 0.16),
+                    .init(color: .clear, location: 0.28), .init(color: .clear, location: 0.48),
+                    .init(color: bg.opacity(0.58), location: 0.70),
+                    .init(color: bg.opacity(0.93), location: 0.86), .init(color: bg, location: 1)
                 ], startPoint: .top, endPoint: .bottom)
                 .allowsHitTesting(false)
             }
             .overlay(alignment: .topLeading) {
                 sourceControl
-                    .padding(.top, 14)
+                    .padding(.top, immersiveTop ? topSafeInset + 48 : 14)
                     .padding(.leading, 16)
             }
             .overlay(alignment: .topTrailing) {
                 if let shown = items[safe: currentIndex] {
                     favoriteButton(session.displayed(shown))
-                        .padding(.top, 10)
+                        .padding(.top, immersiveTop ? topSafeInset + 44 : 10)
                         .padding(.trailing, 12)
                 }
             }

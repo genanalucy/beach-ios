@@ -74,10 +74,10 @@ private struct AccountCatalog: View {
                         Button("编辑首页") { editing = true }
                     }
                 } else {
-                    if let message = session.homeError {
+                    if !immersiveHero, let message = session.homeError {
                         RetryStrip(message: message) { await session.refresh() }.padding(.bottom)
                     }
-                    if session.indexingEmby {
+                    if !immersiveHero, session.indexingEmby {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
                             Text("正在更新 Emby 媒体库").font(.caption).foregroundStyle(.secondary)
@@ -85,6 +85,17 @@ private struct AccountCatalog: View {
                     }
                     ForEach(layout.visible) { row in
                         section(row).padding(.bottom, 20)
+                    }
+                    if immersiveHero {
+                        if let message = session.homeError {
+                            RetryStrip(message: message) { await session.refresh() }.padding(.bottom)
+                        }
+                        if session.indexingEmby {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("正在更新 Emby 媒体库").font(.caption).foregroundStyle(.secondary)
+                            }.padding([.horizontal, .bottom])
+                        }
                     }
                     if session.home == nil && layout.visible.contains(where: { $0.id.defaultSource != nil }) {
                         if session.homeError == nil {
@@ -97,9 +108,14 @@ private struct AccountCatalog: View {
             }.padding(.top, layout.visible.first?.id == .hero ? 0 : 12)
         }
         .beachBackground()
-        .navigationTitle("Beach")
+        .ignoresSafeArea(edges: immersiveHero ? .top : [])
+        .navigationTitle(immersiveHero && !showTop ? "" : "Beach")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(immersiveHero && !showTop ? .hidden : .automatic, for: .navigationBar)
+        .toolbarColorScheme(immersiveHero && !showTop ? .dark : nil, for: .navigationBar)
     }
+
+    private var immersiveHero: Bool { layout.visible.first?.id == .hero && session.home != nil }
 
     @ViewBuilder
     private func section(_ row: HomeLayout.Row) -> some View {
@@ -123,14 +139,14 @@ private struct AccountCatalog: View {
             CatalogShortcuts(seed: seed)
         case .hero:
             if let home = session.home {
-                HomeFilms(row: row, home: home, seed: seed, changing: changing, shuffle: shuffle)
+                HomeFilms(row: row, home: home, seed: seed, changing: changing, shuffle: shuffle, immersiveTop: immersiveHero)
                     .id(row)
             }
         case .walls:
             if session.home != nil { DiscoverWalls() }
         case .continuing, .recent, .recommended:
             if let home = session.home {
-                HomeFilms(row: row, home: home, seed: seed, changing: changing, shuffle: shuffle)
+                HomeFilms(row: row, home: home, seed: seed, changing: changing, shuffle: shuffle, immersiveTop: false)
                     .id(row)
             }
         }
@@ -224,6 +240,7 @@ private struct HomeFilms: View {
     let seed: Int
     let changing: Bool
     let shuffle: () async -> Void
+    let immersiveTop: Bool
     @State private var queried: [Film]?
     @State private var libraryName: String?
     @State private var failure: String?
@@ -252,7 +269,7 @@ private struct HomeFilms: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            header
+            if row.id != .hero { header }
             if let failure {
                 RetryStrip(message: failure) { attempt += 1 }
             } else if let items {
@@ -263,7 +280,7 @@ private struct HomeFilms: View {
                 } else if row.id == .hero {
                     HomeHeroBanner(items: items, row: row, libraryName: libraryName,
                                    destination: AnyView(destination), changing: changing,
-                                   shuffle: shuffle)
+                                   shuffle: shuffle, immersiveTop: immersiveTop)
                 } else if row.id == .continuing {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: 12) {
