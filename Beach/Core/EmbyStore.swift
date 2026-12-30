@@ -432,7 +432,7 @@ actor EmbyStore {
 
     private func rememberStopConflict(_ user: EmbyUserData, edit: SourceEdit) {
         guard let stop = edit.previousStop, stop.position == 0,
-              (user.clearsPlayback && edit.stopConflict != nil) ||
+              (user.clearsPlayback && (edit.before.hasHistory || edit.stopConflict != nil)) ||
               (user.hasHistory && conflictsWithReport(user, baseline: edit.before, report: stop)),
               !hasOlderPlaybackDate(user, than: edit.stopConflict ?? edit.before) else { return }
         // A partial catalog must never supply the favorite on retry.
