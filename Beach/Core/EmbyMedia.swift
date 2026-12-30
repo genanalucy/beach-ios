@@ -26,6 +26,7 @@ extension EmbyMovie {
     // Preserve metadata already known for surviving versions while dropping
     // versions that Emby has withdrawn.
     mutating func replaceSources(_ versions: [EmbySource]) {
+        guard !versions.isEmpty else { return }
         let previous = sources
         sources = versions.map { version in
             guard let old = previous.first(where: { $0.id == version.id }) else { return version }
@@ -288,6 +289,9 @@ extension EmbyStore {
         try checkMediaAccess()
         guard epoch == generation, let index = groups[id]?.firstIndex(where: { $0.movie.id == item }) else {
             throw CancellationError()
+        }
+        guard !info.sources.isEmpty else {
+            throw BeachError("当前 Emby 没有可用片源。")
         }
         groups[id]?[index].movie.replaceSources(info.sources)
         guard !groups[id]![index].movie.sources.isEmpty else {
