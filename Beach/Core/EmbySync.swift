@@ -181,7 +181,7 @@ extension EmbyStore {
                 $0.item == sample.item && $0.field == "progress"
             }) {
                 local.pending[index].previousStop = sample.target
-                if local.pending[index].nonce != nonce { try saveLocal() }
+                if local.pending[index].nonce != nonce || sample.target.position == 0 { try saveLocal() }
             }
             let initial = indexedUser(source.itemID)
             if let initial { reportReads[nonce] = ReportRead(item: source.itemID, initial: initial) }
@@ -302,6 +302,7 @@ extension EmbyStore {
             local.pending.append(SourceEdit(item:source.itemID,source:source.mediaID,field:field,
                                             before:previous?.before ?? before,target:next,playback:playback,
                                             previousStop:field == "progress" ? previous?.previousStop : nil,
+                                            stopConflict:field == "progress" ? previous?.stopConflict : nil,
                                             previousStart:field == "progress" ? previous?.previousStart : nil,
                                             previousProgress:field == "progress" ? previous?.previousProgress : nil,
                                             followsConfirmedStop: field == "progress" && (verifyStop ||
@@ -460,7 +461,8 @@ extension EmbyStore {
                     $0.playCountMissing != true && remote.playCount == $0.playCount
             } ?? false
             if !echo { beforeWrites[change.item] = nil }
-            guard local.pending.first(where: { $0.item == change.item && eligible($0) })?.nonce == change.nonce else { continue }
+            guard let pending = local.pending.first(where: { $0.item == change.item && eligible($0) }),
+                  pending.nonce == change.nonce else { continue }
             if live && checkins[key] != playback { continue }
             // A catalog or detail refresh can finish during this GET. Recheck
             // the field we are about to write before trusting the older read.
@@ -472,18 +474,19 @@ extension EmbyStore {
                 } else if change.field == "favorite" {
                     remote = favoriteRead(remote, item: change.item, current: current, echo: echo)
                 }
-                // A failed stop skipped recheckReport. Protect the observed
-                // conflict even if a detail changed only the favorite during GET.
-                if change.field == "progress", let stop = change.previousStop,
-                   conflictsWithReport(current, baseline: change.before, report: stop) {
-                    remote = preservingConflict(remote, observed: current, baseline: change.before, report: stop)
-                }
                 // A replica still showing the cleared stop cannot settle a new
                 // PlayedItems edit. Leave that edit queued and allow favorites.
                 if change.isManualPlaybackEdit, isStaleAfterClear(remote, item: change.item) {
                     deferred[change.item] = .playback
                     continue
                 }
+            }
+            // A failed stop skipped recheckReport. The latest observation may
+            // be from an incomplete page, even when the index is unavailable.
+            if verify, change.field == "progress", let stop = pending.previousStop,
+               let observed = pending.stopConflict ?? indexedUser(change.item),
+               pending.stopConflict != nil || conflictsWithReport(observed, baseline: change.before, report: stop) {
+                remote = preservingConflict(remote, observed: observed, baseline: change.before, report: stop)
             }
             let collision: Bool
             switch change.field {
@@ -544,6 +547,7 @@ extension EmbyStore {
                 }) {
                     local.pending[next].before = remote
                     local.pending[next].previousStop = nil
+                    local.pending[next].stopConflict = nil
                     local.pending[next].previousStart = nil
                     local.pending[next].previousProgress = nil
                     local.pending[next].followsConfirmedStop = nil
@@ -724,6 +728,7 @@ extension EmbyStore {
                 local.pending[index].previousStart = nil
                 local.pending[index].previousProgress = nil
                 local.pending[index].previousStop = nil
+                local.pending[index].stopConflict = nil
                 local.pending[index].followsConfirmedStop = nil
             }
             try saveLocal()

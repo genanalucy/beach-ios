@@ -72,6 +72,9 @@ struct SourceEdit: Codable {
     var playback: EmbyPlaybackReport?
     // A replaced stop may have reached Emby even when we lost its response.
     var previousStop: EmbyUserData?
+    // A cancelled catalog pass or a cleared index can lose a seek that
+    // already superseded this stop. Keep it only until the retry settles.
+    var stopConflict: EmbyUserData?
     // Playing and Progress can both be plausible server positions until
     // the first progress update or stop is acknowledged.
     var previousStart: EmbyUserData?
@@ -427,7 +430,22 @@ actor EmbyStore {
         return user
     }
 
-    func observePlayback(_ user: EmbyUserData, item: String) {
+    private func rememberStopConflict(_ user: EmbyUserData, edit: SourceEdit) {
+        guard let stop = edit.previousStop, stop.position == 0,
+              (user.clearsPlayback && edit.stopConflict != nil) ||
+              (user.hasHistory && conflictsWithReport(user, baseline: edit.before, report: stop)),
+              !hasOlderPlaybackDate(user, than: edit.stopConflict ?? edit.before) else { return }
+        // A partial catalog must never supply the favorite on retry.
+        var observed = user
+        observed.favorite = false
+        guard observed != edit.stopConflict,
+              let index = local.pending.firstIndex(where: { $0.nonce == edit.nonce }) else { return }
+        local.pending[index].stopConflict = observed
+        try? saveLocal()
+    }
+
+    func observePlayback(_ user: EmbyUserData, item: String, catalogStops: [String: SourceEdit]? = nil) {
+        if let edit = (catalogStops ?? pendingStops)[item] { rememberStopConflict(user, edit: edit) }
         var inFlight = false
         for (key, read) in reportReads where read.item == item {
             inFlight = true
@@ -768,7 +786,7 @@ actor EmbyStore {
                                conflicts[movie.id].map({ !hasOlderPlaybackDate(user, than: $0) }) ?? true {
                                 conflicts[movie.id] = user
                             }
-                            observePlayback(user, item: movie.id)
+                            observePlayback(user, item: movie.id, catalogStops: stops)
                         }
                         if let previous, olderPlayback(movie.user, than: previous) ||
                             (!movie.user.hasHistory && !movie.user.clearsPlayback &&
