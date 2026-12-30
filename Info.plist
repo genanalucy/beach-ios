@@ -20,6 +20,8 @@
     <string>$(MARKETING_VERSION)</string>
     <key>BeachReleaseVersion</key>
     <string>$(MARKETING_VERSION)$(BEACH_RELEASE_SUFFIX)</string>
+    <key>BeachFeedbackURL</key>
+    <string>$(BEACH_FEEDBACK_URL)</string>
     <key>CFBundleVersion</key>
     <string>$(CURRENT_PROJECT_VERSION)</string>
     <key>LSRequiresIPhoneOS</key>

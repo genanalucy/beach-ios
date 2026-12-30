@@ -160,7 +160,7 @@ struct FeedbackHistoryView: View {
     }
 }
 
-private struct FeedbackDetail: View {
+struct FeedbackDetail: View {
     let id: UUID
     private let history = FeedbackHistory.shared
     @Environment(\.dismiss) private var dismiss
@@ -168,6 +168,14 @@ private struct FeedbackDetail: View {
     @State private var error: String?
     @State private var verifying = false
     @State private var removing = false
+    @State private var replies: [FeedbackComment] = []
+    @State private var firstPage = 1
+    @State private var reply = ""
+    @State private var requestID = UUID()
+    @State private var canReply = false
+    @State private var confirming = false
+    @State private var sending = false
+    @State private var sent = false
 
     var body: some View {
         ScrollView {
@@ -180,10 +188,10 @@ private struct FeedbackDetail: View {
                         if let updated = record.updated {
                             LabeledContent("最近更新") { Text(updated, format: .dateTime) }
                         }
-                        LabeledContent("回复", value: "\(record.comments)")
                         Link(destination: url) {
-                            Label("在 GitHub 查看并回复 #\(number)", systemImage: "arrow.up.right.square")
+                            Label("在 GitHub 查看 #\(number)", systemImage: "arrow.up.right.square")
                         }
+                        thread(record, number: number)
                     } else {
                         Text("尚未匹配到 GitHub 提交记录。可用 Issue 编号核对本机反馈标记。")
                             .font(.footnote).foregroundStyle(.secondary)
@@ -204,17 +212,40 @@ private struct FeedbackDetail: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("删除本机记录", systemImage: "trash", role: .destructive) { removing = true }
+                    .disabled(sending)
             }
         }
-        .confirmationDialog("删除此条本机记录？GitHub 上的 Issue 不受影响。", isPresented: $removing, titleVisibility: .visible) {
+        .confirmationDialog("删除本机记录和回复凭证？删除后无法再通过本机追加回复。GitHub 上的 Issue 不受影响。", isPresented: $removing, titleVisibility: .visible) {
             Button("删除本机记录", role: .destructive) {
-                history.remove(id)
-                dismiss()
+                do {
+                    if let relay = FeedbackRelay.configured {
+                        try FeedbackKey(id: id, origin: relay.origin).remove()
+                    }
+                    history.remove(id)
+                    dismiss()
+                } catch {
+                    self.error = error.localizedDescription
+                }
             }
             Button("取消", role: .cancel) {}
         }
+        .alert("公开回复这条反馈？", isPresented: $confirming) {
+            Button("取消", role: .cancel) {}
+            Button("确认回复") { sendReply() }
+        } message: {
+            Text("回复将在 GitHub 公开，请勿包含账号、密码、服务器地址等隐私信息。")
+        }
+        .onChange(of: reply) {
+            requestID = UUID()
+            if !reply.isEmpty { sent = false }
+        }
         .feedbackPage()
-        .onAppear { history.markRead(id) }
+        .task {
+            history.markRead(id)
+            if let number = history.records.first(where: { $0.id == id })?.number {
+                await check(number)
+            }
+        }
         .refreshable {
             if let number = history.records.first(where: { $0.id == id })?.number {
                 await check(number)
@@ -222,21 +253,89 @@ private struct FeedbackDetail: View {
                 await history.refresh()
                 error = history.error
                 history.markRead(id)
+                if let number = history.records.first(where: { $0.id == id })?.number {
+                    await check(number)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func thread(_ record: FeedbackRecord, number: Int) -> some View {
+        Divider()
+        LabeledContent("回复", value: "\(record.comments)")
+        if firstPage > 1 {
+            Button("加载更早的回复") { Task { await check(number, earlier: true) } }
+                .disabled(verifying || sending)
+        }
+        ForEach(replies) { comment in
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(verbatim: comment.user?.login ?? "GitHub 用户").lineLimit(1)
+                    Spacer()
+                    Text(comment.createdAt, format: .relative(presentation: .named))
+                }.font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: comment.text).textSelection(.enabled)
+            }
+        }
+        if canReply {
+            TextField("补充问题信息或回复开发者", text: $reply, axis: .vertical)
+                .lineLimit(3...8).textFieldStyle(.roundedBorder).disabled(sending)
+            HStack {
+                if sent { Label("回复已提交", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
+                Spacer()
+                Button { confirming = true } label: {
+                    if sending { ProgressView() }
+                    else { Label("公开回复", systemImage: "paperplane") }
+                }
+                .disabled(verifying || sending || reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+    }
+
+    private func sendReply() {
+        guard !sending, let relay = FeedbackRelay.configured,
+              let number = history.records.first(where: { $0.id == id })?.number else { return }
+        sending = true
+        Task {
+            defer { sending = false }
+            do {
+                guard let key = try FeedbackKey(id: id, origin: relay.origin).read() else {
+                    throw BeachError("此设备没有这条反馈的回复凭证。")
+                }
+                try await relay.comment(id: id, number: number, requestID: requestID, body: reply, key: key)
+                reply = ""
+                sent = true
+                await check(number)
+            } catch {
+                self.error = error.localizedDescription
             }
         }
     }
 
     @MainActor
-    private func check(_ number: Int) async {
+    private func check(_ number: Int, earlier: Bool = false) async {
         guard !verifying else { return }
         verifying = true
         defer { verifying = false }
         do {
-            try await history.verify(id, number: number)
-            history.markRead(id)
+            if let relay = FeedbackRelay.configured {
+                canReply = try FeedbackKey(id: id, origin: relay.origin).read() != nil
+            }
+            if !earlier {
+                try await history.verify(id, number: number)
+                history.markRead(id)
+            }
+            let count = history.records.first(where: { $0.id == id })?.comments ?? 0
+            let page = earlier ? firstPage - 1 : max(1, (count + 99) / 100)
+            let values = try await history.comments(number: number, page: page)
+            replies = earlier ? values + replies.filter { item in !values.contains { $0.id == item.id } } : values
+            firstPage = page
             error = nil
         } catch {
-            self.error = (error as? BeachError)?.message ?? "暂时无法核对 Issue，请稍后重试。"
+            if !Task.isCancelled {
+                self.error = (error as? BeachError)?.message ?? "暂时无法获取反馈和回复，请稍后重试。"
+            }
         }
     }
 }

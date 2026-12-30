@@ -7,11 +7,22 @@ enum FeedbackArchive {
         .appendingPathComponent("BeachFeedbackMedia", isDirectory: true).standardizedFileURL
 
     static func make(report: String, media: [URL]) async throws -> URL {
+        try await prepare(report: report, media: media).url
+    }
+
+    struct Package {
+        let url: URL
+        // Never reopen the shared Documents path for an upload. It can be
+        // replaced by another export or an edit in Files during confirmation.
+        let bytes: Data
+    }
+
+    static func prepare(report: String, media: [URL]) async throws -> Package {
         do {
             let documents = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
                                                         appropriateFor: nil, create: true)
-            return try export(report: report, media: media, source: mediaDirectory,
-                              destination: documents.appendingPathComponent("Feedback", isDirectory: true))
+            return try package(report: report, media: media, source: mediaDirectory,
+                               destination: documents.appendingPathComponent("Feedback", isDirectory: true))
         } catch let error as BeachError {
             throw error
         } catch is CancellationError {
@@ -23,6 +34,11 @@ enum FeedbackArchive {
 
     static func export(report: String, media: [URL], source: URL, destination: URL,
                        compress: (URL) throws -> Data = zip) throws -> URL {
+        try package(report: report, media: media, source: source, destination: destination, compress: compress).url
+    }
+
+    static func package(report: String, media: [URL], source: URL, destination: URL,
+                        compress: (URL) throws -> Data = zip) throws -> Package {
         try Task.checkCancellation()
         guard media.count <= mediaCountLimit else { throw BeachError("最多可添加 5 个附件。") }
         guard report.utf8.count <= 25_000_000 else { throw BeachError("反馈内容过长，请精简后重试。") }
@@ -64,7 +80,7 @@ enum FeedbackArchive {
         #else
         try data.write(to: output, options: .atomic)
         #endif
-        return output
+        return Package(url: output, bytes: data)
     }
 
     private static func zip(_ directory: URL) throws -> Data {

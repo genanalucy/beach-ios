@@ -23,6 +23,26 @@ struct FeedbackRecord: Codable, Identifiable {
     }
 }
 
+struct FeedbackComment: Decodable, Identifiable {
+    struct Author: Decodable { let login: String }
+    let id: Int
+    let user: Author?
+    let body: String
+    let createdAt: Date
+    let issueUrl: URL
+
+    var text: String {
+        var lines = body.components(separatedBy: .newlines)
+        while lines.last?.isEmpty == true { lines.removeLast() }
+        let prefix = "<!-- beach-comment:"
+        if let last = lines.last, last.hasPrefix(prefix), last.hasSuffix(" -->"),
+           UUID(uuidString: String(last.dropFirst(prefix.count).dropLast(4))) != nil {
+            lines.removeLast()
+        }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 private struct PublicFeedbackIssue: Decodable {
     struct Label: Decodable { let name: String }
     struct User: Decodable { let login: String }
@@ -77,10 +97,25 @@ final class FeedbackHistory {
         records = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode([FeedbackRecord].self, from: $0) } ?? []
     }
 
-    func remember(id: UUID, title: String) {
-        guard !records.contains(where: { $0.id == id }) else { return }
-        records.insert(FeedbackRecord(id: id, title: String(title.prefix(100)), created: Date()), at: 0)
+    func remember(id: UUID, title: String, number: Int? = nil) {
+        if let index = records.firstIndex(where: { $0.id == id }) {
+            guard let number, number > 0, records[index].number == nil else { return }
+            records[index].number = number
+        } else {
+            records.insert(FeedbackRecord(id: id, title: String(title.prefix(100)), created: Date(), number: number), at: 0)
+        }
         save()
+    }
+
+    func comments(number: Int, page: Int) async throws -> [FeedbackComment] {
+        guard number > 0, page > 0, records.contains(where: { $0.number == number }) else {
+            throw BeachError("找不到对应的本机反馈。")
+        }
+        let issue = "\(Self.endpoint)/\(number)"
+        let url = URL(string: "\(issue)/comments?per_page=100&page=\(page)")!
+        let data = try await request(url)
+        try Task.checkCancellation()
+        return try decoder.decode([FeedbackComment].self, from: data).filter { $0.issueUrl.absoluteString == issue }
     }
 
     func markRead(_ id: UUID? = nil) {
