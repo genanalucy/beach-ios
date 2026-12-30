@@ -356,7 +356,7 @@ extension EmbyStore {
     }
 
     func hasOlderPlaybackDate(_ user: EmbyUserData, than current: EmbyUserData) -> Bool {
-        guard let date = current.historyDate else { return false }
+        guard let date = current.confirmedZero == true ? current.lastPlayed : current.historyDate else { return false }
         return hasOlderPlaybackDate(user, than: date)
     }
 
@@ -676,6 +676,12 @@ extension EmbyStore {
     }
 
     private func acknowledge(_ change: SourceEdit, user: EmbyUserData, refresh: Bool, accepted: Bool = true) throws {
+        var user = user
+        if accepted && change.field == "progress" {
+            user.confirmedZero = change.target.position == 0 && user.hasOnlyPlaybackDate ? true : nil
+        } else if change.isManualPlaybackEdit {
+            user.confirmedZero = nil
+        }
         if accepted, change.field == "progress" || change.isManualPlaybackEdit {
             let key = change.item + ":" + change.source
             if let playback = change.playback, checkins[key] == playback {

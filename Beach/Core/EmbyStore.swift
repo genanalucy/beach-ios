@@ -347,6 +347,12 @@ actor EmbyStore {
 
     func preservePlayback(_ user: EmbyUserData, item: String, current: EmbyUserData,
                           explicitZero: Bool = false) -> EmbyUserData {
+        if current.confirmedZero == true, !user.clearsPlayback,
+           !user.hasHistory || hasOlderPlaybackDate(user, than: current) {
+            var saved = current
+            saved.favorite = user.favorite
+            return saved
+        }
         if let previous = clearedPlayback[item] {
             if !current.hasHistory { return afterClear(user, since: previous) }
             if isStaleAfterClear(user, since: previous) {
@@ -626,6 +632,11 @@ actor EmbyStore {
     private func catalogUser(_ incoming: EmbyUserData, item: String, cleared: ClearedPlayback? = nil) -> EmbyUserData {
         guard let current = indexedUser(item) else { return incoming }
         let fields = indexChanges?[item]
+        if current.confirmedZero == true, fields?.playback != true {
+            var saved = preservePlayback(incoming, item: item, current: current)
+            if fields?.favorite == true { saved.favorite = current.favorite }
+            return saved
+        }
         if fields?.playback != true, cleared != nil || !current.hasHistory,
            let previous = cleared ?? clearedPlayback[item] {
             var saved = afterClear(incoming, since: previous)

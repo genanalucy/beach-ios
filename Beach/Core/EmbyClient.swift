@@ -31,6 +31,8 @@ struct EmbyUserData: Codable, Equatable {
     // Preserve the numeric cache format, but distinguish omitted counts from explicit zeroes.
     var playCountMissing: Bool?
     var lastPlayed: String?
+    // Local receipt only. A server timestamp alone can be a preview.
+    var confirmedZero: Bool?
 }
 
 struct EmbySource: Identifiable, Codable, Equatable {
