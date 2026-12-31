@@ -7,9 +7,10 @@ import UIKit
 @MainActor
 final class VLCScrubReader {
     static var opens = 0
-    init(url: URL, direct: Bool) { Self.opens += 1 }
+    static func whenStopped(_ completion: @escaping @MainActor () -> Void) { completion() }
+    init(url: URL, direct: Bool, userAgent: String? = nil) { Self.opens += 1 }
     func image(seconds: Double, duration: Double) async -> UIImage? { nil }
-    func stop() {}
+    func stop(completion: (@MainActor () -> Void)? = nil) { completion?() }
 }
 
 @MainActor
@@ -17,7 +18,8 @@ final class MPVScrubReader {
     static var opens = 0
     static var modes = [Bool]()
     static var failKeyframe = false
-    init(url: URL, direct: Bool) { Self.opens += 1 }
+    static func whenStopped(_ completion: @escaping @MainActor () -> Void) { completion() }
+    init(url: URL, direct: Bool, userAgent: String? = nil) { Self.opens += 1 }
     func image(seconds: Double, duration: Double, keyframes: Bool) async -> (UIImage, Double)? {
         Self.modes.append(keyframes)
         // A cancelled backend can still deliver its last image.
@@ -26,7 +28,7 @@ final class MPVScrubReader {
         let image = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 18)).image { _ in }
         return (image, keyframes ? floor(seconds / 8) * 8 : seconds)
     }
-    func stop() {}
+    func stop(completion: (@MainActor () -> Void)? = nil) { completion?() }
 }
 
 struct GesturePreferences { let timelineHaptic = false }

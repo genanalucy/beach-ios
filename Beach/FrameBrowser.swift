@@ -28,6 +28,14 @@ struct FrameBrowser: View {
         return playback != nil || session?.playerMode != .fullScreen || (session?.playing == nil && inbox?.playing == nil)
     }
 
+    private func acquireSessionPlayer(_ stopPreview: @escaping @MainActor () -> Void) -> (@MainActor () -> Void)? {
+        guard let session else { return {} }
+        guard !session.erased, !session.waitingForPlayerTeardown else { return nil }
+        let token = UUID()
+        session.registerActivePlayer(token, stopPreview: stopPreview)
+        return { [weak session] in session?.unregisterActivePlayer(token) }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -37,7 +45,8 @@ struct FrameBrowser: View {
                     Button("重试", systemImage: "arrow.clockwise") {
                         if let reload { reload() }
                         else if canRead {
-                            reader.retry(timeline, url: url, direct: direct, userAgent: userAgent, session: session)
+                            reader.retry(timeline, url: url, direct: direct, userAgent: userAgent,
+                                         acquirePlayer: acquireSessionPlayer)
                         }
                     }
                 }
@@ -71,8 +80,12 @@ struct FrameBrowser: View {
             if current != index { current = index }
         }
         .task(id: canRead) {
-            if canRead { reader.start(timeline, url: url, direct: direct, userAgent: userAgent, session: session) }
-            else { reader.stop() }
+            if canRead {
+                reader.start(timeline, url: url, direct: direct, userAgent: userAgent,
+                             acquirePlayer: acquireSessionPlayer)
+            } else {
+                reader.stop()
+            }
         }
         .onDisappear { reader.stop() }
         .alert("精彩时刻", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {

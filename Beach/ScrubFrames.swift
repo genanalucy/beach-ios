@@ -342,12 +342,11 @@ final class FrameBrowserReader: ObservableObject {
     private var releasePlayer: (@MainActor () -> Void)?
 
     func start(_ timeline: FrameTimeline, url: URL, direct: Bool, userAgent: String? = nil,
-               session: BeachSession?) {
-        guard !Task.isCancelled, session?.erased != true, session?.waitingForPlayerTeardown != true else { return }
-        if let session, releasePlayer == nil {
-            let token = UUID()
-            session.registerActivePlayer(token, stopPreview: { [self] in stop() })
-            releasePlayer = { [weak session] in session?.unregisterActivePlayer(token) }
+               acquirePlayer: ((@escaping @MainActor () -> Void) -> (@MainActor () -> Void)?)? = nil) {
+        guard !Task.isCancelled else { return }
+        if releasePlayer == nil, let acquirePlayer {
+            guard let release = acquirePlayer({ [self] in stop() }) else { return }
+            releasePlayer = release
         }
         self.timeline = timeline
         reader.prepare(url: url, direct: direct, userAgent: userAgent)
@@ -372,12 +371,12 @@ final class FrameBrowserReader: ObservableObject {
     func hide(_ index: Int) { queue.hide(index) }
 
     func retry(_ timeline: FrameTimeline, url: URL, direct: Bool, userAgent: String? = nil,
-               session: BeachSession?) {
+               acquirePlayer: ((@escaping @MainActor () -> Void) -> (@MainActor () -> Void)?)? = nil) {
         stop()
         misses = 0
         paused = false
         failed.removeAll()
-        start(timeline, url: url, direct: direct, userAgent: userAgent, session: session)
+        start(timeline, url: url, direct: direct, userAgent: userAgent, acquirePlayer: acquirePlayer)
     }
 
     private func schedule() {
