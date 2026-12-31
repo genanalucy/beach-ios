@@ -39,7 +39,7 @@ struct InboxSettingsView: View {
         }
         .disabled(testing)
         .beachBackground(grouped: true)
-        .navigationTitle("临时导入服务")
+        .navigationTitle("链接服务设置")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
@@ -85,84 +85,148 @@ struct InboxView: View {
     @Environment(BeachSession.self) private var session: BeachSession?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
+    @Environment(\.horizontalSizeClass) private var widthClass
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var text = ""
     @State private var submission: String?
     @State private var pendingPlayID: String?
-    @State private var closeAfterDetail = false
+    @State private var quickPlay: InboxTask?
+    @State private var playback: InboxPlaybackRequest?
+    @State private var settings = false
+    @State private var options = InboxListOptions()
     @State private var items: [InboxTask] = []
+    @State private var stats: InboxStats?
     @State private var total = 0
     @State private var loaded = false
+    @State private var loading = false
     @State private var historyClientID: UUID?
     @State private var loadID = UUID()
+    @State private var refreshNonce = 0
     @State private var historyError: String?
     @State private var importError: String?
-    @State private var playback: InboxPlaybackRequest?
+    @State private var selecting = false
+    @State private var selectedIDs = Set<String>()
+    @State private var confirmation: InboxBatch?
+    @State private var progress: String?
+    @State private var result: String?
     @FocusState private var editing: Bool
     var isSheet = false
 
+    private var busy: Bool { progress != nil || submission != nil || quickPlay != nil }
+
+    private var listQuery: InboxListOptions {
+        InboxListOptions(filter: options.filter, query: options.query.trimmingCharacters(in: .whitespacesAndNewlines),
+                         sort: options.sort)
+    }
+
     private var canPoll: Bool {
-        phase == .active && playback == nil && inbox.client != nil && historyClientID == inbox.client?.id
+        phase == .active && playback == nil && !settings && !busy && confirmation == nil
+            && inbox.client != nil && historyClientID == inbox.client?.id
     }
 
     private var shouldPollHistory: Bool {
-        canPoll && items.contains { $0.id != pendingPlayID && $0.needsRefresh }
+        canPoll && (items.contains { $0.id != pendingPlayID && $0.needsRefresh }
+                    || (stats?.counts.importing ?? 0) > 0 && pendingPlayID == nil)
     }
 
     var body: some View {
-        List {
-            if inbox.client == nil {
-                Section {
-                    NavigationLink { InboxSettingsView() } label: {
-                        Label(inbox.loadError ?? "配置临时导入服务", systemImage: "bolt.horizontal.circle")
-                    }
+        content
+            .beachBackground()
+            .navigationTitle(selecting ? "已选 \(selectedIDs.count) 项" : "链接")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { toolbar }
+            .safeAreaInset(edge: .bottom) { bottomBar }
+            .interactiveDismissDisabled(progress != nil)
+            .navigationDestination(for: String.self) { id in
+                if let client = inbox.client, client.id == historyClientID,
+                   let task = items.first(where: { $0.id == id }) {
+                    InboxDetailView(task: task, client: client, onEmbyPlay: dismissInbox)
+                } else {
+                    ContentUnavailableView("链接已失效", systemImage: "link")
                 }
             }
-            Section { input }
-            if let client = inbox.client, historyClientID == client.id {
-                Section("临时历史") { history(client) }
+            .sheet(isPresented: $settings) {
+                NavigationStack {
+                    InboxSettingsView()
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("取消") { settings = false }
+                            }
+                        }
+                }
             }
-        }
-        .beachBackground(grouped: true)
-        .navigationTitle("磁力 / 临时导入")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if isSheet {
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+            .fullScreenCover(item: $playback, onDismiss: { Task { await refresh() } }) { request in
+                InboxPlayerView(item: request.item, stream: request.stream)
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                NavigationLink { InboxSettingsView() } label: { Label("临时导入服务", systemImage: "gearshape") }
+            .confirmationDialog("确认操作", isPresented: Binding(
+                get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
+            ), presenting: confirmation) { batch in
+                if batch.action == .delete {
+                    Button("删除 \(batch.ids.count) 项", role: .destructive) { run(batch) }
+                } else {
+                    Button("转入 Emby") { run(batch) }
+                }
+                Button("取消", role: .cancel) {}
+            } message: { batch in
+                if batch.action == .delete {
+                    Text("将删除选中的 \(batch.ids.count) 项及对应的临时文件。已转入 Emby 的影片受保护，不会受影响。")
+                } else {
+                    Text("将选中的 \(batch.ids.count) 部影片转入 Emby？入库后无法从链接中删除。")
+                }
             }
+    }
+
+    private var content: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                if let client = inbox.client, client.id == historyClientID {
+                    VStack(spacing: 14) {
+                        input.disabled(selecting || busy)
+                        if let stats { InboxResourceCard(stats: stats) }
+                        InboxBrowseBar(options: $options, counts: stats?.counts)
+                            .disabled(busy)
+                    }
+                    .padding(.horizontal)
+                    history(client)
+                } else if inbox.client == nil {
+                    setupCard
+                }
+            }.padding(.vertical)
         }
         .scrollDismissesKeyboard(.interactively)
-        .onAppear {
-            if closeAfterDetail { dismissInbox() }
-            else { inbox.reloadIfNeeded() }
-        }
+        .refreshable { await refresh() }
+        .onAppear { inbox.reloadIfNeeded() }
         .onChange(of: phase) { _, value in
             if value == .active { inbox.reloadIfNeeded() }
         }
-        .task(id: inbox.client?.id) {
-            if historyClientID != inbox.client?.id {
-                historyClientID = inbox.client?.id
-                items = []
-                total = 0
-                loaded = false
-                historyError = nil
-                importError = nil
-                pendingPlayID = nil
-                submission = nil
-            }
-            if isSheet, let incoming = inbox.pendingImportText {
-                text = incoming
-                if inbox.client != nil {
-                    inbox.pendingImportText = nil
-                    submit()
-                }
+        .onChange(of: inbox.client?.id, initial: true) { _, id in
+            guard historyClientID != id else { return }
+            historyClientID = id
+            resetHistory()
+            options = InboxListOptions()
+            stats = nil
+            importError = nil
+            result = nil
+            progress = nil
+            pendingPlayID = nil
+            quickPlay = nil
+            submission = nil
+            text = ""
+        }
+        .onChange(of: listQuery) { _, _ in resetHistory() }
+        .task(id: inbox.importID) { acceptImport() }
+        .task(id: historyClientID) { acceptImport() }
+        .task(id: ListRequest(client: historyClientID, options: listQuery, nonce: refreshNonce)) {
+            if !listQuery.query.isEmpty {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
             }
             await refresh()
         }
         .task(id: submission) {
             if let submission { await importLink(submission) }
+        }
+        .task(id: quickPlay?.id) {
+            if let quickPlay, let client = inbox.client { await playNow(quickPlay, client: client) }
         }
         .task(id: canPoll ? pendingPlayID : nil) {
             guard canPoll, let id = pendingPlayID, let client = inbox.client else { return }
@@ -172,104 +236,299 @@ struct InboxView: View {
             guard shouldPollHistory else { return }
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(3)) } catch { return }
-                await refresh()
+                if !loading { await refresh() }
             }
-        }
-        .refreshable { await refresh() }
-        .fullScreenCover(item: $playback, onDismiss: { Task { await refresh() } }) { request in
-            InboxPlayerView(item: request.item, stream: request.stream)
         }
         .onDisappear {
             pendingPlayID = nil
             submission = nil
+            quickPlay = nil
         }
     }
 
+    private struct ListRequest: Equatable {
+        let client: UUID?
+        let options: InboxListOptions
+        let nonce: Int
+    }
+
+    @ToolbarContentBuilder
+    private var toolbar: some ToolbarContent {
+        if selecting {
+            ToolbarItem(placement: .topBarLeading) {
+                let all = !items.isEmpty && selectedIDs.count == items.count
+                Button(all ? "取消全选" : "全选") {
+                    selectedIDs = all ? [] : Set(items.map(\.id))
+                }.disabled(progress != nil || items.isEmpty)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("完成", action: endSelection).disabled(progress != nil)
+            }
+        } else {
+            if isSheet {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }.disabled(progress != nil)
+                }
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("选择") { select() }.disabled(items.isEmpty || busy)
+                Button("链接服务设置", systemImage: "gearshape") { settings = true }.disabled(busy)
+            }
+        }
+    }
+
+    private var setupCard: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "link").font(.title).foregroundStyle(Color.beachAccent)
+            if let error = inbox.loadError { Text(error).font(.footnote).foregroundStyle(.secondary) }
+            if inbox.pendingImportText != nil { Text("有一条链接待导入").font(.subheadline) }
+            Button("配置链接服务") { settings = true }
+                .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 28)
+        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal)
+    }
+
     private var input: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            TextField("magnet:?、ed2k:// 或分享文字", text: $text, axis: .vertical)
-                .lineLimit(2...5)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .focused($editing)
-            HStack {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                TextField("粘贴磁力或 ed2k 链接", text: $text)
+                    .lineLimit(1).textInputAutocapitalization(.never)
+                    .autocorrectionDisabled().focused($editing)
+                    .submitLabel(.go).onSubmit { submit() }
                 PasteButton(payloadType: String.self) { values in
                     text = values.joined(separator: "\n")
-                    guard InboxImportLink.containsSupportedLink(text) else {
-                        importError = "剪贴板中没有可用的链接。"
-                        return
-                    }
-                    importError = nil
-                    if inbox.client != nil { submit() }
+                    submit()
                 }
-                .buttonStyle(.borderless)
-                Spacer()
+                .labelStyle(.iconOnly).buttonStyle(.borderless)
                 Button(action: submit) {
                     if submission != nil { ProgressView().controlSize(.small) }
-                    else { Label("导入并播放", systemImage: "play.fill") }
+                    else { Text("导入").fontWeight(.semibold) }
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(inbox.client == nil || !InboxImportLink.containsSupportedLink(text))
+                .tint(Color.beachAccent).buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+                .disabled(!InboxImportLink.containsSupportedLink(text))
             }
-            .font(.subheadline)
+            .font(.subheadline).padding(.leading, 15).padding(.trailing, 6).padding(.vertical, 6)
+            .background(.primary.opacity(0.06), in: Capsule())
             if let importError { Text(importError).font(.footnote).foregroundStyle(.red) }
             if pendingPlayID != nil {
                 Button("取消自动播放", systemImage: "xmark.circle") { pendingPlayID = nil }
                     .font(.footnote).buttonStyle(.borderless)
             }
         }
-        .disabled(submission != nil)
-        .padding(.vertical, 4)
     }
 
     @ViewBuilder
     private func history(_ client: InboxClient) -> some View {
         if let historyError {
-            RetryStrip(message: historyError) { await refresh() }
+            RetryStrip(message: historyError) { await refresh() }.padding(.horizontal)
         } else if items.isEmpty {
             if loaded {
-                ContentUnavailableView("还没有临时任务", systemImage: "tray")
+                let empty = listQuery.filter == .all && listQuery.query.isEmpty
+                ContentUnavailableView(empty ? "还没有链接" : "没有符合条件的链接",
+                                       systemImage: empty ? "link" : "magnifyingglass")
             } else { ProgressView().frame(maxWidth: .infinity) }
         }
-        ForEach(items) { task in
-            NavigationLink {
-                InboxDetailView(task: task, client: client, onEmbyPlay: { closeAfterDetail = true })
-            } label: {
-                InboxRow(task: task, client: client)
-            }
-            if task.isInEmby {
-                InboxEmbyActions(item: InboxItem(task: task, client: client), onPlay: dismissInbox) {
-                    loadID = UUID()
-                    items.removeAll { $0.id == task.id }
-                    total = max(0, total - 1)
+        LazyVGrid(columns: homePosterColumns(widthClass: widthClass, typeSize: typeSize),
+                  alignment: .leading, spacing: 18) {
+            ForEach(items) { task in
+                let selected = selectedIDs.contains(task.id)
+                let poster = InboxPosterCard(task: task, client: client, selecting: selecting, selected: selected)
+                if selecting {
+                    Button {
+                        if !selectedIDs.insert(task.id).inserted { selectedIDs.remove(task.id) }
+                    } label: { poster }
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                } else {
+                    NavigationLink(value: task.id) { poster }
+                        .overlay(alignment: .topTrailing) {
+                            if task.playable || task.isInEmby { playButton(task) }
+                        }
+                        .contextMenu { menu(task, client: client) }
                 }
-                .id(task.updatedAt)
-                .disabled(submission != nil || pendingPlayID == task.id)
             }
         }
+        .buttonStyle(.plain).padding(.horizontal).disabled(busy)
         if items.count < total {
-            Button("加载更多") { Task { await refresh(more: true) } }.buttonStyle(.borderless)
+            Button("加载更多") { Task { await refresh(more: true) } }
+                .disabled(loading || busy)
         }
     }
 
+    private func playButton(_ task: InboxTask) -> some View {
+        Button { startPlayback(task) } label: {
+            Group {
+                if quickPlay?.id == task.id { ProgressView().controlSize(.small).tint(.white) }
+                else { Image(systemName: "play.fill").font(.caption.bold()).foregroundStyle(.white) }
+            }
+            .frame(width: 29, height: 29)
+            .background(.black.opacity(0.56), in: Circle())
+            .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel("播放 \(task.title)")
+    }
+
+    @ViewBuilder
+    private func menu(_ task: InboxTask, client: InboxClient) -> some View {
+        if task.playable || task.isInEmby {
+            Button(task.isInEmby ? "在 Emby 播放" : "播放", systemImage: "play.fill") { startPlayback(task) }
+        }
+        if InboxTaskAction.promote.allows(task) {
+            Button("转入 Emby", systemImage: "square.and.arrow.down.on.square") {
+                confirmation = InboxBatch(.promote, tasks: [task], client: client)
+            }
+        }
+        if InboxTaskAction.rescrape.allows(task) {
+            Button("重新刮削", systemImage: "arrow.clockwise") {
+                run(InboxBatch(.rescrape, tasks: [task], client: client))
+            }
+        }
+        Button("多选", systemImage: "checkmark.circle") { select(task.id) }
+        if InboxTaskAction.delete.allows(task) {
+            Button("删除", systemImage: "trash", role: .destructive) {
+                confirmation = InboxBatch(.delete, tasks: [task], client: client)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var bottomBar: some View {
+        if progress != nil || selecting || result != nil {
+            Group {
+                if let progress {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text(progress).monospacedDigit()
+                    }
+                } else if selecting, let client = inbox.client {
+                    let tasks = items.filter { selectedIDs.contains($0.id) }
+                    InboxSelectionBar(tasks: tasks, client: client) { batch in
+                        if batch.action == .rescrape { run(batch) }
+                        else { confirmation = batch }
+                    }
+                } else if let result {
+                    Text(result).task(id: result) {
+                        do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                        self.result = nil
+                    }
+                }
+            }
+            .font(.subheadline.weight(.medium))
+            .padding(.horizontal, 14).frame(minHeight: 50)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
+            .overlay { RoundedRectangle(cornerRadius: 24).strokeBorder(.primary.opacity(0.12), lineWidth: 0.5) }
+            .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+        }
+    }
+
+    private func select(_ id: String? = nil) {
+        editing = false
+        pendingPlayID = nil
+        result = nil
+        selectedIDs = Set([id].compactMap { $0 })
+        selecting = true
+    }
+
+    private func endSelection() {
+        selecting = false
+        selectedIDs.removeAll()
+        confirmation = nil
+    }
+
+    private func run(_ batch: InboxBatch) {
+        guard !busy, inbox.client === batch.client, !batch.ids.isEmpty else { return }
+        loadID = UUID()
+        loading = false
+        pendingPlayID = nil
+        result = nil
+        progress = "正在处理 0/\(batch.ids.count)…"
+        Task {
+            var completed = 0
+            for (index, id) in batch.ids.enumerated() {
+                guard inbox.client === batch.client, session?.erased != true else { return }
+                progress = "正在处理 \(index + 1)/\(batch.ids.count)…"
+                guard let item = items.first(where: { $0.id == id }), batch.action.allows(item) else { continue }
+                do {
+                    let updated = try await batch.action.apply(id: id, client: batch.client)
+                    guard inbox.client === batch.client else { return }
+                    if let updated {
+                        replace(updated)
+                    } else {
+                        items.removeAll { $0.id == id }
+                        selectedIDs.remove(id)
+                        total = max(0, total - 1)
+                    }
+                    completed += 1
+                } catch {
+                    guard inbox.client === batch.client else { return }
+                }
+            }
+            endSelection()
+            progress = nil
+            result = batch.summary(completed: completed)
+            acceptImport()
+            await refresh()
+        }
+    }
+
+    private func acceptImport() {
+        guard let incoming = inbox.pendingImportText, let client = inbox.client,
+              client.id == historyClientID, progress == nil else { return }
+        inbox.pendingImportText = nil
+        settings = false
+        endSelection()
+        quickPlay = nil
+        text = incoming
+        submit()
+    }
+
     private func submit() {
+        guard InboxImportLink.containsSupportedLink(text) else {
+            importError = "没有找到磁力或 ed2k 链接。"
+            return
+        }
         editing = false
         pendingPlayID = nil
         importError = nil
+        options = InboxListOptions()
         submission = text
+    }
+
+    private func startPlayback(_ task: InboxTask) {
+        guard !busy else { return }
+        pendingPlayID = nil
+        importError = nil
+        quickPlay = task
+    }
+
+    private func playNow(_ task: InboxTask, client: InboxClient) async {
+        defer { if !Task.isCancelled { quickPlay = nil } }
+        do {
+            if task.isInEmby {
+                try await inbox.playInEmby(task, client: client, session: session, dismissInbox: dismissInbox)
+            } else {
+                try await play(task, stream: nil, client: client)
+            }
+        } catch {
+            guard !Task.isCancelled, inbox.client === client else { return }
+            result = readableError(error)
+        }
     }
 
     private func dismissInbox() {
         if isSheet { inbox.showingInbox = false }
-        else { dismiss() }
     }
 
-    private func autoplayEmby(_ task: InboxTask, client: InboxClient) async {
+    private func autoplayEmby(_ task: InboxTask, client: InboxClient, pendingID: String? = nil) async {
         do {
-            try await inbox.playInEmby(task, client: client, session: session, automatic: true, dismissInbox: dismissInbox)
+            try await inbox.playInEmby(task, client: client, session: session, automatic: true,
+                                       shouldContinue: { pendingPlayID == pendingID }, dismissInbox: dismissInbox)
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled, inbox.client === client, pendingPlayID == pendingID else { return }
             importError = readableError(error)
         }
     }
@@ -284,6 +543,7 @@ struct InboxView: View {
             task.stream = nil
             text = ""
             loadID = UUID()
+            loading = false
             items.removeAll { $0.id == task.id }
             items.insert(task, at: 0)
             if task.isInEmby {
@@ -293,6 +553,7 @@ struct InboxView: View {
             } else if task.importing {
                 pendingPlayID = task.id
             }
+            await refresh()
         } catch {
             guard !Task.isCancelled, inbox.client === client else { return }
             importError = readableError(error)
@@ -311,13 +572,13 @@ struct InboxView: View {
     private func pollAutoplay(id: String, client: InboxClient) async {
         while pendingPlayID == id && !Task.isCancelled {
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            guard pendingPlayID == id, inbox.client === client else { return }
+            guard !Task.isCancelled, pendingPlayID == id, inbox.client === client else { return }
             do {
                 let task = try await client.task(id: id)
                 guard !Task.isCancelled, pendingPlayID == id, inbox.client === client else { return }
-                if let index = items.firstIndex(where: { $0.id == id }) { items[index] = task }
+                replace(task)
                 if task.isInEmby {
-                    await autoplayEmby(task, client: client)
+                    await autoplayEmby(task, client: client, pendingID: id)
                 } else if task.playable {
                     let stream = try await client.stream(id: id)
                     guard !Task.isCancelled, pendingPlayID == id, inbox.client === client else { return }
@@ -331,34 +592,112 @@ struct InboxView: View {
                 guard !Task.isCancelled, pendingPlayID == id, inbox.client === client else { return }
                 importError = readableError(error)
             }
+            guard !Task.isCancelled, pendingPlayID == id, inbox.client === client else { return }
             pendingPlayID = nil
+            // Clearing pendingPlayID cancels this task. Let the list own the refresh.
+            refreshNonce &+= 1
+        }
+    }
+
+    private func resetHistory() {
+        loadID = UUID()
+        items = []
+        total = 0
+        loaded = false
+        loading = false
+        historyError = nil
+        endSelection()
+    }
+
+    private func replace(_ task: InboxTask) {
+        guard let index = items.firstIndex(where: { $0.id == task.id }) else { return }
+        let requested = listQuery
+        if task.matches(filter: requested.filter, query: requested.query) {
+            items[index] = task
+        } else {
+            items.remove(at: index)
+            selectedIDs.remove(task.id)
+            total = max(0, total - 1)
         }
     }
 
     private func refresh(more: Bool = false) async {
-        guard let client = inbox.client else { return }
+        guard !Task.isCancelled, let client = inbox.client, historyClientID == client.id, progress == nil else { return }
+        let requested = listQuery
         let revision = UUID()
         loadID = revision
+        loading = true
+        defer { if loadID == revision { loading = false } }
         do {
-            var rows: [InboxTask] = []
-            var count = 0
+            try InboxListOptions.validateTrimmedQuery(requested.query)
             let limit = max(50, items.count + (more ? 50 : 0))
-            repeat {
-                let page = try await client.tasks(limit: min(200, limit - rows.count), offset: rows.count)
-                guard !Task.isCancelled, inbox.client === client, loadID == revision else { return }
-                rows += page.items
-                count = page.total
-                if page.items.isEmpty { break }
-            } while rows.count < min(count, limit)
-            var seen = Set<String>()
-            items = rows.filter { seen.insert($0.id).inserted }
-            total = count
+            let page = try await client.history(limit: limit, options: requested)
+            guard !Task.isCancelled, inbox.client === client, loadID == revision, listQuery == requested else { return }
+            items = page.items
+            total = page.total
+            stats = page.stats
+            selectedIDs.formIntersection(items.map(\.id))
             historyError = nil
             loaded = true
         } catch {
-            guard !Task.isCancelled, inbox.client === client, loadID == revision else { return }
+            guard !Task.isCancelled, inbox.client === client, loadID == revision, listQuery == requested else { return }
             historyError = readableError(error)
         }
+    }
+}
+
+private struct InboxBatch {
+    let action: InboxTaskAction
+    let ids: [String]
+    let client: InboxClient
+
+    init(_ action: InboxTaskAction, tasks: [InboxTask], client: InboxClient) {
+        self.action = action
+        self.ids = tasks.filter(action.allows).map(\.id)
+        self.client = client
+    }
+
+    func summary(completed: Int) -> String {
+        let summary: String
+        switch action {
+        case .promote: summary = "已提交 \(completed) 部入库"
+        case .rescrape: summary = "已提交 \(completed) 部重刮"
+        case .delete: summary = "已删除 \(completed) 项"
+        }
+        return completed == ids.count ? summary : "\(summary) · \(ids.count - completed) 项未完成"
+    }
+}
+
+private struct InboxSelectionBar: View {
+    let tasks: [InboxTask]
+    let client: InboxClient
+    let perform: (InboxBatch) -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text("已选 \(tasks.count) 项").foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            action(.promote, label: "入库", icon: "square.and.arrow.down.on.square")
+            if tasks.contains(where: InboxTaskAction.rescrape.allows) {
+                action(.rescrape, label: "重刮", icon: "arrow.clockwise")
+            }
+            action(.delete, label: "删除", icon: "trash")
+        }
+        .font(.footnote.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.75)
+    }
+
+    private func action(_ action: InboxTaskAction, label: String, icon: String) -> some View {
+        let batch = InboxBatch(action, tasks: tasks, client: client)
+        return Button(role: action == .delete ? .destructive : nil) {
+            perform(batch)
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: icon).font(.body)
+                Text("\(label) (\(batch.ids.count))").monospacedDigit()
+            }.frame(minHeight: 44)
+        }
+        .tint(action == .delete ? .red : Color.beachAccent)
+        .disabled(batch.ids.isEmpty)
     }
 }
 
@@ -367,6 +706,7 @@ private struct InboxImage: View {
     let client: InboxClient
     let path: String?
     var edge: CGFloat = 420
+    var placeholder: String?
     @State private var image: UIImage?
     private static let cache = NSCache<NSString, UIImage>()
 
@@ -375,7 +715,15 @@ private struct InboxImage: View {
         Color.secondary.opacity(0.1)
             .overlay {
                 if let image { Image(uiImage: image).resizable().scaledToFill() }
-                else { Image(systemName: "film").foregroundStyle(.secondary) }
+                else {
+                    VStack(spacing: 6) {
+                        Image(systemName: "film").font(.title2)
+                        if let placeholder {
+                            Text(placeholder).font(.caption2.weight(.medium))
+                                .lineLimit(1).padding(.horizontal, 6)
+                        }
+                    }.foregroundStyle(.secondary)
+                }
             }
             .clipped()
             .accessibilityHidden(true)
@@ -394,26 +742,213 @@ private struct InboxImage: View {
     }
 }
 
-private struct InboxRow: View {
-    let task: InboxTask
-    let client: InboxClient
+private struct InboxResourceCard: View {
+    let stats: InboxStats
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        HStack(spacing: 12) {
-            InboxImage(client: client, path: task.metadata.artwork?.poster)
-                .frame(width: 60, height: 88).clipShape(RoundedRectangle(cornerRadius: 6))
-            VStack(alignment: .leading, spacing: 6) {
-                Text(task.title).font(.headline).lineLimit(2)
-                HStack {
-                    InboxCode(code: task.metadata.code ?? task.embyCode)
-                    if task.videoSize > 0 {
-                        Text(ByteCountFormatter.string(fromByteCount: task.videoSize, countStyle: .file))
-                            .font(.caption).foregroundStyle(.secondary)
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 10))
+        let local = InboxBytes.format(stats.localCacheBytes)
+        VStack(alignment: .leading, spacing: 10) {
+            layout {
+                metric("临时占用", InboxBytes.format(stats.tempCloudBytes), "\(stats.counts.pending) 部待整理")
+                if let space = stats.cloudSpace {
+                    let usage = InboxBytes.format(space.usedBytes, compact: true)
+                        + "/" + InboxBytes.format(space.totalBytes, compact: true)
+                    metric("115 空间", "剩 " + InboxBytes.format(space.freeBytes), usage,
+                           fraction: Double(space.usedBytes) / Double(max(1, space.totalBytes)))
+                }
+                if let quota = stats.offlineQuota {
+                    metric("离线配额", "剩 \(quota.left)", "共 \(quota.total)")
+                } else {
+                    metric("本机缓存", local, "共 \(stats.counts.total) 条")
+                }
+            }
+            if stats.offlineQuota != nil {
+                Text("本机缓存 \(local) · 共 \(stats.counts.total) 条")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
+        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.primary.opacity(0.09), lineWidth: 0.5) }
+    }
+
+    private func metric(_ title: String, _ value: String, _ detail: String, fraction: Double? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.subheadline.weight(.semibold))
+            Text(detail).font(.caption2).foregroundStyle(.secondary)
+            if let fraction {
+                GeometryReader { proxy in
+                    Capsule().fill(.primary.opacity(0.08))
+                        .overlay(alignment: .leading) {
+                            Capsule().fill(Color.beachAccent)
+                                .frame(width: proxy.size.width * CGFloat(min(1, max(0, fraction))))
+                        }
+                }.frame(height: 3)
+            }
+        }
+        .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct InboxBrowseBar: View {
+    @Binding var options: InboxListOptions
+    let counts: InboxCounts?
+    @State private var searching = false
+    @FocusState private var searchFocused: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 12) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(InboxFilter.allCases) { filter in
+                            pill(filter)
+                        }
                     }
                 }
-                InboxStatus(task: task)
+                Menu {
+                    Picker("排序", selection: $options.sort) {
+                        ForEach(InboxSort.allCases) { sort in Text(sort.label).tag(sort) }
+                    }
+                } label: {
+                    Label(options.sort.label, systemImage: "arrow.up.arrow.down")
+                        .font(.caption.weight(.medium)).lineLimit(1).fixedSize()
+                }
+                Button("搜索", systemImage: "magnifyingglass") {
+                    searching.toggle()
+                    if !searching { options.query = "" }
+                    searchFocused = searching
+                }
+                .labelStyle(.iconOnly)
+                .foregroundStyle(searching ? Color.beachAccent : .secondary)
             }
-        }.padding(.vertical, 4)
+            if searching || !options.query.isEmpty {
+                HStack {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("搜索番号或片名", text: $options.query)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .focused($searchFocused).submitLabel(.search)
+                    Button("关闭搜索", systemImage: "xmark.circle.fill") {
+                        options.query = ""
+                        searching = false
+                    }.labelStyle(.iconOnly).foregroundStyle(.secondary)
+                }
+                .font(.subheadline).padding(10)
+                .background(.primary.opacity(0.06), in: Capsule())
+            }
+        }
+    }
+
+    private func pill(_ filter: InboxFilter) -> some View {
+        let active = options.filter == filter
+        let contrast = scheme == .dark ? Color.black : .white
+        return Button { options.filter = filter } label: {
+            HStack(spacing: 5) {
+                Text(filter.label).font(.subheadline.weight(.medium))
+                if let counts {
+                    Text("\(counts[filter])").font(.caption2.bold()).monospacedDigit()
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background((active ? contrast : .primary).opacity(0.12), in: Capsule())
+                }
+            }
+            .foregroundStyle(active ? contrast : .primary)
+            .padding(.horizontal, 11).frame(minHeight: 32)
+            .background(active ? Color.beachAccent : .primary.opacity(0.08), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+private struct InboxPosterCard: View {
+    let task: InboxTask
+    let client: InboxClient
+    let selecting: Bool
+    let selected: Bool
+
+    private var subtitle: String {
+        if let code = task.metadata.code?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty { return code }
+        if !task.embyCode.isEmpty { return task.embyCode }
+        if task.playable && task.scrapeStatus == "failed" { return "刮削失败" }
+        return task.linkKind == "magnet" ? "磁力链接" : "ed2k"
+    }
+
+    private var status: (label: String, color: Color) {
+        if task.isInEmby { return ("Emby", .beachAccent) }
+        if task.status == "promoted" { return ("已入库", .white.opacity(0.9)) }
+        if task.status == "failed" || task.promotionFailed { return ("失败", .red) }
+        if task.status == "offlining" { return ("离线 \(Int(progress))%", .white) }
+        if task.playable && task.scrapeStatus == "failed" { return ("刮削失败", .red) }
+        if task.scrapeStatus == "scraping" { return ("刮削中", .white) }
+        if task.playable { return ("可播", .sea) }
+        return (task.statusLabel, .white)
+    }
+
+    private var progress: Double { min(100, max(0, task.offlineProgress)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            cover
+            Text(task.title)
+                .font(.subheadline.weight(.medium))
+                .multilineTextAlignment(.leading).lineLimit(2, reservesSpace: true)
+            Text(subtitle).font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(Color.beachAccent).lineLimit(1)
+        }
+        .contentShape(Rectangle())
+    }
+
+    private var cover: some View {
+        RoundedRectangle(cornerRadius: 8).fill(.quaternary)
+            .aspectRatio(2 / 3, contentMode: .fit)
+            .overlay {
+                InboxImage(client: client, path: task.metadata.artwork?.poster, placeholder: subtitle)
+            }
+            .overlay(alignment: .bottomLeading) {
+                HStack(spacing: 2) {
+                    Text(status.label).foregroundStyle(status.color)
+                        .padding(.horizontal, 4).padding(.vertical, 2)
+                        .background(.black.opacity(0.35), in: Capsule())
+                    Spacer(minLength: 0)
+                    if task.videoSize > 0 {
+                        Text(InboxBytes.format(task.videoSize, compact: true))
+                    } else if let seconds = task.metadata.runtimeSeconds, seconds > 0 {
+                        Text(PlaybackGeometry.timestamp(Double(seconds)))
+                    }
+                }
+                .font(.caption2.bold()).monospacedDigit().foregroundStyle(.white)
+                .lineLimit(1).minimumScaleFactor(0.7)
+                .padding(7).padding(.top, 12)
+                .background(LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom))
+            }
+            .overlay(alignment: .bottomLeading) {
+                if task.status == "offlining" {
+                    GeometryReader { proxy in
+                        Color.sea.frame(width: proxy.size.width * CGFloat(progress / 100))
+                    }.frame(height: 3)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(alignment: .topTrailing) {
+                if selecting {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(selected ? Color.beachAccent : .white)
+                        .background(.black.opacity(0.48), in: Circle())
+                        .frame(width: 44, height: 44).accessibilityHidden(true)
+                }
+            }
+            .overlay {
+                if selected { RoundedRectangle(cornerRadius: 8).strokeBorder(Color.beachAccent, lineWidth: 2) }
+            }
     }
 }
 
@@ -491,23 +1026,16 @@ final class InboxItem {
         }
     }
 
-    enum Action { case promote, delete, rescrape }
-
-    func perform(_ action: Action) async {
+    func perform(_ action: InboxTaskAction) async {
         guard !busy, !deleted else { return }
+        guard action.allows(task) || (action == .promote && task.promotionFailed) else { return }
         busy = true
         revision = UUID()
         failure = nil
         defer { busy = false }
         do {
-            switch action {
-            case .promote: task = try await client.promote(id: task.id)
-            case .rescrape: task = try await client.rescrape(id: task.id)
-            case .delete:
-                guard task.canDelete else { return }
-                try await client.delete(id: task.id)
-                deleted = true
-            }
+            if let updated = try await action.apply(id: task.id, client: client) { task = updated }
+            else { deleted = true }
         } catch { failure = readableError(error) }
     }
 }
@@ -531,7 +1059,7 @@ struct InboxTaskActions: View {
             } else if !item.task.isInEmby && ["promoting", "promoted"].contains(item.task.status) {
                 InboxStatus(task: item.task)
             }
-            if item.task.canDelete {
+            if InboxTaskAction.delete.allows(item.task) {
                 Button("删除", role: .destructive) { deleting = true }.tint(.red)
             }
         }
@@ -546,7 +1074,7 @@ struct InboxTaskActions: View {
         } message: { Text("转入后，影片将由 Emby 媒体库管理，无法在临时历史中删除。") }
         .alert("删除临时任务？", isPresented: $deleting) {
             Button("删除", role: .destructive) {
-                guard item.task.canDelete, !item.busy else { return }
+                guard InboxTaskAction.delete.allows(item.task), !item.busy else { return }
                 beforeDelete()
                 Task {
                     await item.perform(.delete)
@@ -711,7 +1239,7 @@ struct InboxDetailView: View {
                 InboxTaskActions(item: item, onDeleted: { dismiss() })
                     .buttonStyle(.bordered)
             }
-            if !task.isInEmby && task.playable && task.scrapeStatus == "failed" {
+            if !task.isInEmby && task.canRescrape {
                 Button("重新刮削", systemImage: "arrow.clockwise") { Task { await item.perform(.rescrape) } }
             }
         }.disabled(resolving || item.busy)

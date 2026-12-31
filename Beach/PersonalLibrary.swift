@@ -88,9 +88,6 @@ struct PersonalLibrary: View {
                 if let summaryError { RetryStrip(message: summaryError, retry: load) }
             }
             Section("个人资料库") {
-                NavigationLink { InboxView() } label: {
-                    Label("磁力 / 临时导入", systemImage: "tray.and.arrow.down.fill")
-                }
                 NavigationLink { MomentsGallery() } label: {
                     Label("精彩时刻", systemImage: "bookmark.fill")
                 }
@@ -109,7 +106,7 @@ struct PersonalLibrary: View {
             }
             Section("设置") {
                 NavigationLink { InboxSettingsView() } label: {
-                    Label("临时导入服务", systemImage: "bolt.horizontal.circle")
+                    Label("链接服务设置", systemImage: "link")
                 }
                 if let store = session.client.emby {
                     NavigationLink { EmbyLibraries(store: store) } label: {

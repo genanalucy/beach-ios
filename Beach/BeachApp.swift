@@ -59,7 +59,12 @@ private struct RootView: View {
                 ProgressView().onAppear(perform: load)
             }
         }
-        .sheet(isPresented: $inbox.showingInbox, onDismiss: { inbox.pendingImportText = nil }) {
+        .sheet(isPresented: Binding(
+            get: { session == nil && !switching && (initialized || error != nil) && inbox.showingInbox },
+            set: { inbox.showingInbox = $0 }
+        ), onDismiss: {
+            if session == nil { inbox.pendingImportText = nil }
+        }) {
             NavigationStack { InboxView(isSheet: true) }
                 .id(inbox.importID)
                 .environment(session)

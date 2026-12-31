@@ -41,11 +41,6 @@ private struct AccountCatalog: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    NavigationLink { InboxView() } label: {
-                        Label("磁力 / 临时导入", systemImage: "tray.and.arrow.down")
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
                     Button("编辑首页", systemImage: "slider.horizontal.3") { editing = true }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -389,6 +384,12 @@ private struct HomeLibrary: View {
 
 private let posterColumns = [GridItem(.adaptive(minimum: 98, maximum: 160), spacing: 12)]
 
+func homePosterColumns(widthClass: UserInterfaceSizeClass?, typeSize: DynamicTypeSize) -> [GridItem] {
+    guard widthClass == .compact else { return posterColumns }
+    let count = typeSize.isAccessibilitySize ? (typeSize >= .accessibility3 ? 1 : 2) : 3
+    return Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: count)
+}
+
 struct FilmGrid: View {
     @Environment(\.horizontalSizeClass) private var widthClass
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -399,9 +400,7 @@ struct FilmGrid: View {
     var home = false
 
     private var columns: [GridItem] {
-        guard home, widthClass == .compact else { return posterColumns }
-        let count = typeSize.isAccessibilitySize ? (typeSize >= .accessibility3 ? 1 : 2) : 3
-        return Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: count)
+        home ? homePosterColumns(widthClass: widthClass, typeSize: typeSize) : posterColumns
     }
 
     var body: some View {

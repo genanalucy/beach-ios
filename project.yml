@@ -47,8 +47,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.beach.player.beta
         MARKETING_VERSION: "1.1.0"
-        CURRENT_PROJECT_VERSION: "61"
-        BEACH_RELEASE_SUFFIX: "-beta.29"
+        CURRENT_PROJECT_VERSION: "62"
+        BEACH_RELEASE_SUFFIX: "-beta.30"
         BEACH_FEEDBACK_URL: ""
         SWIFT_OBJC_BRIDGING_HEADER: Beach/BeachSnapshot.h
         SWIFT_VERSION: "5.0"

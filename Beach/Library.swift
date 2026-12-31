@@ -2,21 +2,36 @@ import Network
 import SwiftUI
 
 struct Library: View {
+    private enum LibraryTab: Hashable { case home, library, links, personal }
+
     @Bindable var session: BeachSession
+    @Environment(InboxCoordinator.self) private var inbox
     @Environment(\.scenePhase) private var phase
     @State private var started = false
+    @State private var selectedTab: LibraryTab = .home
+    @State private var linksPath: [String] = []
 
     var body: some View {
-        TabView {
+        TabView(selection: $selectedTab) {
             NavigationStack { NativeCatalog() }
                 .tabItem { Label("首页", systemImage: "house.fill") }
+                .tag(LibraryTab.home)
             NavigationStack { BrowseFilms() }
                 .tabItem { Label("资料库", systemImage: "rectangle.stack.fill") }
-            NavigationStack { FollowedLibrary() }
-                .tabItem { Label("关注", systemImage: "person.2.fill") }
+                .tag(LibraryTab.library)
+            NavigationStack(path: $linksPath) { InboxView() }
+                .tabItem { Label("链接", systemImage: "link") }
+                .tag(LibraryTab.links)
             NavigationStack { PersonalLibrary() }
                 .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }
                 .badge(session.pending)
+                .tag(LibraryTab.personal)
+        }
+        .onChange(of: inbox.showingInbox, initial: true) { _, showing in
+            if showing { openLinks() }
+        }
+        .onChange(of: inbox.pendingImportText, initial: true) { _, text in
+            if text != nil { openLinks() }
         }
         .accessibilityHidden(session.playing != nil && session.playerMode == .fullScreen)
         .overlay {
@@ -65,6 +80,12 @@ struct Library: View {
                 first = false
             }
         }
+    }
+
+    private func openLinks() {
+        linksPath.removeAll()
+        selectedTab = .links
+        inbox.showingInbox = false
     }
 }
 

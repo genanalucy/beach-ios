@@ -234,10 +234,31 @@ struct InboxTask: Identifiable, Codable, Sendable {
 
     var importing: Bool { !isInEmby && ["queued", "offlining", "generating_strm"].contains(status) }
     var promotionFailed: Bool { !isInEmby && status == "promoting" && !errorMessage.isEmpty }
+    var canRescrape: Bool { playable && scrapeStatus != "scraping" && scrapeStatus != "pending" }
     var needsRefresh: Bool {
         if isInEmby { return false }
         if status == "promoting" { return !promotionFailed }
-        return importing || scrapeStatus == "scraping"
+        return importing || scrapeStatus == "scraping" || (playable && scrapeStatus == "pending")
+    }
+
+    // Mirror the service's status groups when an older server ignores list parameters.
+    func matches(filter: InboxFilter, query: String) -> Bool {
+        guard status != "deleting" else { return false }
+        let included: Bool
+        switch filter {
+        case .all: included = true
+        case .pending: included = !isInEmby && (status == "playable" || status == "ready")
+        case .importing: included = importing || (!isInEmby && status == "promoting" && !promotionFailed)
+        case .imported: included = isInEmby || status == "promoted"
+        case .failed: included = !isInEmby && (status == "failed" || promotionFailed)
+        }
+        guard included else { return false }
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return true }
+        let fields = [displayName, videoFilename, embyCode, embyTitle, metadata.code, metadata.title,
+                      metadata.originalTitle, metadata.summary, metadata.studio, metadata.series,
+                      metadata.year, metadata.releaseDate].compactMap { $0 }
+        return (fields + metadata.actors + metadata.tags).contains { $0.localizedCaseInsensitiveContains(term) }
     }
 
     public static func matchEmbyFilm(in films: [Film], itemId: String, code: String) -> Film? {
@@ -282,9 +303,139 @@ extension EmbyStore {
     }
 }
 
+enum InboxFilter: String, CaseIterable, Identifiable, Sendable {
+    case all, pending, importing, imported, failed
+    var id: Self { self }
+    var label: String {
+        switch self {
+        case .all: "全部"
+        case .pending: "待整理"
+        case .importing: "进行中"
+        case .imported: "已入库"
+        case .failed: "失败"
+        }
+    }
+}
+
+enum InboxSort: String, CaseIterable, Identifiable, Sendable {
+    case newest, largest
+    var id: Self { self }
+    var label: String { self == .newest ? "最新导入" : "体积最大" }
+}
+
+struct InboxListOptions: Equatable, Sendable {
+    var filter: InboxFilter = .all
+    var query = ""
+    var sort: InboxSort = .newest
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.filter == rhs.filter
+            && lhs.sort == rhs.sort
+            && lhs.query.unicodeScalars.elementsEqual(rhs.query.unicodeScalars)
+    }
+
+    static func validateTrimmedQuery(_ term: String) throws {
+        guard term.unicodeScalars.count <= 120, !term.unicodeScalars.contains("\0") else {
+            throw BeachError("搜索关键词不能超过 120 个字符且不能包含非法控制字符")
+        }
+    }
+}
+
+enum InboxTaskAction: Sendable {
+    case promote, delete, rescrape
+
+    func allows(_ task: InboxTask) -> Bool {
+        switch self {
+        case .promote: task.canPromote && !task.isInEmby
+        case .rescrape: task.canRescrape && !task.isInEmby
+        case .delete: task.canDelete && task.status != "promoting" && task.status != "promoted"
+        }
+    }
+
+    func apply(id: String, client: InboxClient) async throws -> InboxTask? {
+        switch self {
+        case .promote: return try await client.promote(id: id)
+        case .rescrape: return try await client.rescrape(id: id)
+        case .delete:
+            try await client.delete(id: id)
+            return nil
+        }
+    }
+}
+
+struct InboxCounts: Codable, Sendable, Equatable {
+    let total, pending, importing, imported, promoted, inEmby, failed: Int
+
+    enum CodingKeys: String, CodingKey {
+        case total, pending, importing, imported, promoted, failed
+        case inEmby = "in_emby"
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        total = try fields.decodeIfPresent(Int.self, forKey: .total) ?? 0
+        pending = try fields.decodeIfPresent(Int.self, forKey: .pending) ?? 0
+        importing = try fields.decodeIfPresent(Int.self, forKey: .importing) ?? 0
+        imported = try fields.decodeIfPresent(Int.self, forKey: .imported) ?? 0
+        promoted = try fields.decodeIfPresent(Int.self, forKey: .promoted) ?? 0
+        inEmby = try fields.decodeIfPresent(Int.self, forKey: .inEmby) ?? 0
+        failed = try fields.decodeIfPresent(Int.self, forKey: .failed) ?? 0
+    }
+
+    subscript(filter: InboxFilter) -> Int {
+        switch filter {
+        case .all: total
+        case .pending: pending
+        case .importing: importing
+        case .imported: imported
+        case .failed: failed
+        }
+    }
+}
+
+struct InboxCloudSpace: Codable, Sendable, Equatable {
+    let totalBytes, usedBytes, freeBytes: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case totalBytes = "total_bytes", usedBytes = "used_bytes", freeBytes = "free_bytes"
+    }
+}
+
+struct InboxOfflineQuota: Codable, Sendable, Equatable {
+    let total, used, left: Int
+}
+
+struct InboxStats: Codable, Sendable, Equatable {
+    let counts: InboxCounts
+    let tempCloudBytes, localCacheBytes: Int64
+    let cloudSpace: InboxCloudSpace?
+    let offlineQuota: InboxOfflineQuota?
+
+    enum CodingKeys: String, CodingKey {
+        case counts
+        case tempCloudBytes = "temp_cloud_bytes", localCacheBytes = "local_cache_bytes"
+        case cloudSpace = "cloud_space", offlineQuota = "offline_quota"
+    }
+}
+
+enum InboxBytes {
+    static func format(_ bytes: Int64, compact: Bool = false) -> String {
+        let units = ["B", "KB", "MB", "GB", "TB", "PB", "EB"]
+        var value = Double(max(0, bytes))
+        var index = 0
+        while value >= 1000 && index < units.count - 1 {
+            value /= 1000
+            index += 1
+        }
+        let number = String(format: value.rounded() == value ? "%.0f" : "%.1f", value)
+        return number + (compact ? String(units[index].prefix(1)) : " " + units[index])
+    }
+}
+
 struct InboxTaskList: Codable, Sendable {
     let items: [InboxTask]
     let total: Int
+    public let stats: InboxStats?
 }
 
 struct InboxHealth: Codable, Sendable {
@@ -351,8 +502,56 @@ final class InboxClient: Sendable {
         return task
     }
 
-    func tasks(limit: Int = 50, offset: Int = 0) async throws -> InboxTaskList {
-        try await json("/v1/tasks?limit=\(limit)&offset=\(offset)")
+    func tasks(limit: Int = 50, offset: Int = 0, filter: InboxFilter? = nil,
+               query: String = "", sort: InboxSort? = nil) async throws -> InboxTaskList {
+        var params = [URLQueryItem(name: "limit", value: String(limit)),
+                      URLQueryItem(name: "offset", value: String(offset))]
+        if let filter { params.append(URLQueryItem(name: "filter", value: filter.rawValue)) }
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        try InboxListOptions.validateTrimmedQuery(term)
+        if !term.isEmpty { params.append(URLQueryItem(name: "q", value: term)) }
+        if let sort { params.append(URLQueryItem(name: "sort", value: sort.rawValue)) }
+        var parts = URLComponents()
+        parts.queryItems = params
+        // The service's form decoder treats a literal + as a space.
+        let encoded = (parts.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
+        return try await json("/v1/tasks?" + encoded)
+    }
+
+    func stats() async throws -> InboxStats {
+        try await json("/v1/stats")
+    }
+
+    // Refresh the loaded window, including earlier pages whose order may have changed.
+    func history(limit: Int, options: InboxListOptions) async throws -> InboxTaskList {
+        var rows: [InboxTask] = []
+        var seen = Set<String>()
+        var offset = 0
+        var total = 0
+        var stats: InboxStats?
+        var local = false
+        repeat {
+            try Task.checkCancellation()
+            let page = try await tasks(limit: local ? 200 : min(200, limit - offset), offset: offset,
+                                       filter: options.filter, query: options.query, sort: options.sort)
+            if offset == 0 {
+                stats = page.stats
+                // Legacy deployments omit stats and ignore all three options.
+                local = stats == nil && options != InboxListOptions()
+            }
+            total = page.total
+            let unique = page.items.filter { seen.insert($0.id).inserted }
+            if unique.isEmpty { break }
+            rows += unique
+            offset += page.items.count
+        } while offset < total && (local || offset < limit)
+
+        if local {
+            rows = rows.filter { $0.matches(filter: options.filter, query: options.query) }
+            if options.sort == .largest { rows.sort { $0.videoSize > $1.videoSize } }
+            total = rows.count
+        }
+        return InboxTaskList(items: Array(rows.prefix(limit)), total: total, stats: stats)
     }
 
     func task(id: String) async throws -> InboxTask {
