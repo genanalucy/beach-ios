@@ -10,14 +10,16 @@ import UIKit
 final class MPVScrubReader {
     private let url: URL
     private let direct: Bool
+    private let userAgent: String?
     private var client: MPVClient?
     private var state = MPVClient.State()
     private var serial = 0
     private static var draining: Task<Void, Never>?
 
-    init(url: URL, direct: Bool) {
+    init(url: URL, direct: Bool, userAgent: String? = nil) {
         self.url = url
         self.direct = direct
+        self.userAgent = userAgent
     }
 
     deinit { client?.shutdown() }
@@ -35,7 +37,7 @@ final class MPVScrubReader {
         ]
         if keyframes { options["hr-seek"] = "no" }
         if let ca = Bundle.main.path(forResource: "mpv-ca", ofType: "pem") { options["tls-ca-file"] = ca }
-        if direct { options["user-agent"] = RedirectTarget.playbackUserAgent }
+        if direct { options["user-agent"] = userAgent ?? RedirectTarget.playbackUserAgent }
         return options
     }
 
@@ -91,15 +93,27 @@ final class MPVScrubReader {
         return nil
     }
 
-    func stop() {
+    func stop(completion: (@MainActor () -> Void)? = nil) {
         serial &+= 1
-        guard let client else { return }
-        self.client = nil
-        state = MPVClient.State()
-        let previous = Self.draining
-        Self.draining = Task {
-            await withCheckedContinuation { done in client.shutdown { done.resume() } }
-            await previous?.value
+        if let client {
+            self.client = nil
+            state = MPVClient.State()
+            let previous = Self.draining
+            Self.draining = Task {
+                await withCheckedContinuation { done in client.shutdown { done.resume() } }
+                await previous?.value
+            }
+        }
+        Self.whenStopped(completion)
+    }
+
+    // A cancelled read or an earlier hide may already have detached the client.
+    static func whenStopped(_ completion: (@MainActor () -> Void)?) {
+        guard let completion else { return }
+        guard let draining else { completion(); return }
+        Task { @MainActor in
+            await draining.value
+            completion()
         }
     }
 }

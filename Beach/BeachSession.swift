@@ -30,9 +30,15 @@ final class BeachSession {
     private(set) var playerID = UUID()
     var playingSourceID: String?
     private var activePlayerTokens: Set<UUID> = []
+    @ObservationIgnored private var previewStops: [UUID: @MainActor () -> Void] = [:]
     private var playerTeardownWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    var waitingForPlayerTeardown: Bool { !playerTeardownWaiters.isEmpty }
+    @ObservationIgnored var closeInboxPlayer: (() -> Void)?
     var playing: Film? {
         didSet {
+            // Both stopActivePlayback and direct library selections release the Inbox overlay.
+            closeInboxPlayer?()
+            closeInboxPlayer = nil
             startingMark = nil
             guard let playing else { return }
             // A second tap on the same film brings its existing player to the front.
@@ -44,11 +50,13 @@ final class BeachSession {
         }
     }
 
-    func registerActivePlayer(_ token: UUID) {
+    func registerActivePlayer(_ token: UUID, stopPreview: (@MainActor () -> Void)? = nil) {
         activePlayerTokens.insert(token)
+        previewStops[token] = stopPreview
     }
 
     func unregisterActivePlayer(_ token: UUID) {
+        previewStops[token] = nil
         activePlayerTokens.remove(token)
         guard activePlayerTokens.isEmpty else { return }
         let waiters = playerTeardownWaiters.values
@@ -62,9 +70,19 @@ final class BeachSession {
 
     func stopActivePlayback() async {
         guard !Task.isCancelled else { return }
-        let shouldWait = playing != nil || !activePlayerTokens.isEmpty
         playing = nil
-        guard shouldWait, !activePlayerTokens.isEmpty else { return }
+        await waitForPlayerTeardown()
+    }
+
+    // A replacement selected by the library must keep its new playing value.
+    func waitForPlayerTeardown() async {
+        guard !Task.isCancelled else { return }
+        // A detail grid can stay mounted behind the new player. Stop it now
+        // and keep its token until the decoder shutdown callback arrives.
+        let stops = previewStops.values
+        previewStops.removeAll()
+        stops.forEach { $0() }
+        guard !activePlayerTokens.isEmpty, !Task.isCancelled else { return }
         let waiterID = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -82,14 +100,81 @@ final class BeachSession {
     }
 
     func inboxFilm(for task: InboxTask) async throws -> Film? {
-        guard task.isInEmby, !erased, !Task.isCancelled, let emby = client.emby else { return nil }
+        guard task.isInLibrary, !erased, !Task.isCancelled, let emby = client.emby else { return nil }
         let films = home.map { $0.continuing + $0.recent + $0.recommended } ?? []
         let cached = InboxTask.matchEmbyFilm(in: films, itemId: task.embyItemId,
-                                             code: task.embyItemId.isEmpty ? task.embyCode : "")
+                                             code: task.embyItemId.isEmpty ? task.lookupCode : "")
         if let cached { return cached }
-        let indexed = try await emby.inboxFilm(itemId: task.embyItemId, code: task.embyCode)
+        let indexed = try await emby.inboxFilm(itemId: task.embyItemId, code: task.lookupCode, home: films)
         guard !erased, !Task.isCancelled else { return nil }
-        return indexed ?? InboxTask.matchEmbyFilm(in: films, itemId: "", code: task.embyCode)
+        return indexed
+    }
+
+    private struct PosterLookupKey: Hashable {
+        let client: UUID
+        let task: String
+        let code: String
+        let updated: Double
+    }
+    private final class PosterLookup {
+        var producer: Task<Void, Never>?
+        var waiters: [UUID: CheckedContinuation<String?, Never>] = [:]
+        var itemID: String?
+        var expires = Date.distantFuture
+    }
+    @ObservationIgnored private var posterLookups: [PosterLookupKey: PosterLookup] = [:]
+
+    func inboxPosterItemID(for task: InboxTask, client: InboxClient) async -> String? {
+        guard task.isInLibrary, self.client.emby != nil, !erased, !Task.isCancelled else { return nil }
+        if !task.embyItemId.isEmpty { return task.embyItemId }
+        let key = PosterLookupKey(client: client.id, task: task.id, code: task.lookupCode, updated: task.updatedAt)
+        let waiterID = UUID()
+        let itemID: String? = await withTaskCancellationHandler {
+            await withCheckedContinuation { reply in
+                guard !erased, !Task.isCancelled else { reply.resume(returning: nil); return }
+                if let cached = posterLookups[key], cached.expires > Date() {
+                    if cached.producer == nil { reply.resume(returning: cached.itemID) }
+                    else { cached.waiters[waiterID] = reply }
+                    return
+                }
+                if posterLookups.count >= 256 {
+                    posterLookups = posterLookups.filter { $0.value.expires > Date() }
+                    if let oldest = posterLookups.min(by: { $0.value.expires < $1.value.expires }),
+                       oldest.value.producer == nil { posterLookups[oldest.key] = nil }
+                }
+                let lookup = PosterLookup()
+                lookup.waiters[waiterID] = reply
+                posterLookups[key] = lookup
+                lookup.producer = Task { @MainActor [weak self, weak lookup] in
+                    let current = try? await client.refreshingEmbyID(for: task)
+                    guard let self, !self.erased, !Task.isCancelled else { return }
+                    var result: String?
+                    if let current {
+                        if !current.embyItemId.isEmpty { result = current.embyItemId }
+                        else { result = try? await self.inboxFilm(for: current)?.selectedSource?.itemID }
+                    }
+                    guard let lookup, self.posterLookups[key] === lookup else { return }
+                    lookup.producer = nil
+                    lookup.itemID = result
+                    lookup.expires = Date().addingTimeInterval(result == nil ? 15 : 300)
+                    let waiters = lookup.waiters.values
+                    lookup.waiters.removeAll()
+                    waiters.forEach { $0.resume(returning: result) }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, let lookup = self.posterLookups[key],
+                      let reply = lookup.waiters.removeValue(forKey: waiterID) else { return }
+                if lookup.waiters.isEmpty {
+                    self.posterLookups[key] = nil
+                    lookup.producer?.cancel()
+                }
+                reply.resume(returning: nil)
+            }
+        }
+        guard !erased, !Task.isCancelled else { return nil }
+        return itemID
     }
 
     var editingServer = false
@@ -144,6 +229,7 @@ final class BeachSession {
     var indexingEmby = false
     private var selections: [Int:Film] = [:]
     private var selectionGroups: [String:Int] = [:]
+    private(set) var authoritativeItemSources: [String: [BeachSource]] = [:]
     private var selectionRevision = 0
     private var requestingLists = false
     private var syncAgain = false
@@ -229,22 +315,31 @@ final class BeachSession {
     // The same title can be visible in several tabs or a pushed detail view.
     func displayed(_ film: Film) -> Film {
         if client.emby != nil {
-            // A player or source chooser can outlive a split of its original card.
-            if film.explicitSource == true {
-                guard let source = film.playbackSources.first(where: { $0.id == film.sourceKey }) else { return film }
-                let id = selectionGroups[source.itemID] ?? film.id
-                guard let current = corrections[id] ?? selections[id],
-                      current.playbackSources.contains(where: { $0.itemID == source.itemID }) else { return film }
-                return film.displayingEmby(current)
-            }
-            let group = film.playbackSources.compactMap { selectionGroups[$0.itemID] }.first
-            let id = group ?? film.id
-            return film.displayingEmby(corrections[id] ?? selections[id] ?? corrections[film.id] ?? selections[film.id])
+            return film.displayingEmby(currentCard(for: film)).applyingItemSources(authoritativeItemSources)
         }
         var item = corrections[film.id] ?? film
         item.state = homeStates[film.id]?.merging(film.state) ?? film.state
         if let state = states[film.id] { item.state = item.state.merging(state) }
         return item
+    }
+
+    private func currentCard(for film: Film) -> Film? {
+        // A player or source chooser can outlive a split of its original card.
+        if film.explicitSource == true {
+            guard let source = film.playbackSources.first(where: { $0.id == film.sourceKey }) else { return nil }
+            let id = selectionGroups[source.itemID] ?? film.id
+            guard let current = corrections[id] ?? selections[id],
+                  current.playbackSources.contains(where: { $0.itemID == source.itemID }) else { return nil }
+            return current
+        }
+        let group = film.playbackSources.compactMap { selectionGroups[$0.itemID] }.first
+        let id = group ?? film.id
+        return corrections[id] ?? selections[id] ?? corrections[film.id] ?? selections[film.id]
+    }
+
+    private func recordDiscovery(_ result: (item: String, film: Film)) throws {
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        authoritativeItemSources[result.item] = result.film.playbackSources.filter { $0.itemID == result.item }
     }
 
     private func rememberSelection(_ film: Film) {
@@ -265,7 +360,19 @@ final class BeachSession {
         await cache.remember(film)
     }
 
-    func detail(id: Int) async throws -> Film {
+    func detail(id: Int, pinnedSource: BeachSource? = nil) async throws -> Film {
+        if let store = client.emby, let pinnedSource {
+            guard !erased, !Task.isCancelled else { throw CancellationError() }
+            // Detail metadata is partial. Finish that read before replacing
+            // this item's versions with its complete PlaybackInfo response.
+            guard let card = await store.card(for: pinnedSource) else {
+                throw BeachError("该片源已不在当前媒体库中。")
+            }
+            _ = try? await store.detailMovie(pinnedSource.itemID, refresh: true)
+            let result = try await store.sourceDiscovery(for: card.id, matching: pinnedSource.id)
+            try recordDiscovery(result)
+            return try await refreshSelection(result.film, from: store)
+        }
         let film = try await client.detail(id: id)
         guard let store = client.emby else { return film }
         return try await refreshSelection(film, from: store)
@@ -279,10 +386,11 @@ final class BeachSession {
 
     func sourceChoice(_ source: BeachSource, for film: Film) async throws -> Film {
         guard !erased, !Task.isCancelled, let store = client.emby else { throw CancellationError() }
-        guard film.playbackSources.contains(where: { $0.id == source.id }) else {
+        let offered = film.applyingItemSources(authoritativeItemSources)
+        guard offered.playbackSources.contains(where: { $0.id == source.id }) else {
             throw BeachError("该片源已不在当前媒体库中。")
         }
-        return try await refreshSelection(film.selecting(source), from: store, requiring: source)
+        return try await refreshSelection(offered.selecting(source), from: store, requiring: source)
     }
 
     private func refreshSelection(_ film: Film, from store: EmbyStore,
@@ -300,12 +408,14 @@ final class BeachSession {
         // A sheet can survive a regroup or a version removal. Only the current
         // card can authorize a tap, including versions added by discoverSources.
         if let choice {
-            guard let source = current.playbackSources.first(where: { $0.id == choice.id }) else {
+            let offered = current.applyingItemSources(authoritativeItemSources)
+            guard current.playbackSources.contains(where: { $0.id == choice.id }),
+                  let source = offered.playbackSources.first(where: { $0.id == choice.id }) else {
                 throw BeachError("该片源已不在当前媒体库中。")
             }
-            return current.selecting(source)
+            return offered.selecting(source)
         }
-        let refreshed = film.displayingEmby(current)
+        let refreshed = film.displayingEmby(current).applyingItemSources(authoritativeItemSources)
         if film.explicitSource == true, !refreshed.playbackSources.contains(where: { $0.id == film.sourceKey }) {
             throw BeachError("该片源已不在当前媒体库中。")
         }
@@ -567,12 +677,20 @@ final class BeachSession {
 
     func retire() {
         erased = true
+        authoritativeItemSources.removeAll()
+        for lookup in posterLookups.values {
+            lookup.producer?.cancel()
+            lookup.waiters.values.forEach { $0.resume(returning: nil) }
+            lookup.waiters.removeAll()
+        }
+        posterLookups.removeAll()
         continuingBeforeEdits = nil
         indexing?.cancel()
         playing = nil
     }
 
     func disconnect() async {
+        authoritativeItemSources.removeAll()
         await client.emby?.invalidate(saving: playerWrites)
         playerWrites.removeAll()
         await links.invalidate()
@@ -638,6 +756,7 @@ final class BeachSession {
         corrections.removeAll()
         selections.removeAll()
         selectionGroups.removeAll()
+        authoritativeItemSources.removeAll()
         await links.clear()
         await cache.clear()
         await refresh()
@@ -648,9 +767,9 @@ final class BeachSession {
 
     func discoverSources(for id: Int) async throws {
         guard !erased, let store = client.emby else { throw CancellationError() }
-        let film = try await store.discoverSources(for: id)
-        guard !erased, !Task.isCancelled else { throw CancellationError() }
-        rememberSelection(film)
+        let result = try await store.sourceDiscovery(for: id)
+        try recordDiscovery(result)
+        rememberSelection(result.film)
     }
 
     // A source sheet can outlive a catalog regroup. Resolve its current card
@@ -660,10 +779,11 @@ final class BeachSession {
         let current = displayed(film)
         let requestRevision = selectionRevision
         guard !erased, let store = client.emby else { throw CancellationError() }
-        let updated = try await store.discoverSources(for: current.id)
+        let result = try await store.sourceDiscovery(for: current.id, matching: current.selectedSource?.id)
         guard !erased, !Task.isCancelled, requestRevision == selectionRevision,
               displayed(film).id == current.id else { throw CancellationError() }
-        rememberSelection(updated)
+        try recordDiscovery(result)
+        rememberSelection(result.film)
     }
 
     func setSource(_ source: BeachSource, for film: Film) async {

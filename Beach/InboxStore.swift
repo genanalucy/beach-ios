@@ -62,6 +62,8 @@ final class InboxCoordinator {
     var showingInbox = false
     var pendingImportText: String?
     private(set) var importID = UUID()
+    private(set) var playing: InboxPlaybackRequest?
+    private(set) var playerID = UUID()
     private var playbackRequest: UUID?
     private var autoJumpedEmbyIDs: Set<String> = []
 
@@ -89,7 +91,7 @@ final class InboxCoordinator {
         loadError = nil
         if let config, client?.uses(config) == true { return }
         autoJumpedEmbyIDs.removeAll()
-        playbackRequest = nil
+        closePlayback()
         address = config?.address ?? ""
         client = config.map { InboxClient(config: $0) }
     }
@@ -102,6 +104,38 @@ final class InboxCoordinator {
         showingInbox = true
     }
 
+    func closePlayback() {
+        playbackRequest = nil
+        playing = nil
+    }
+
+    func play(_ request: InboxPlaybackRequest, session: BeachSession?) async {
+        guard let session, !session.erased, !Task.isCancelled, client === request.item.client else { return }
+        let previous = session.playerID
+        playbackRequest = request.id
+        defer { if playbackRequest == request.id { playbackRequest = nil } }
+        playing = nil
+        session.playerMode = .fullScreen
+        await session.stopActivePlayback()
+        guard playbackRequest == request.id, client === request.item.client, !request.item.deleted,
+              !Task.isCancelled, !session.erased, session.playing == nil, session.playerID == previous else { return }
+        playerID = request.id
+        session.closeInboxPlayer = { [weak self, id = request.id] in
+            if self?.playing?.id == id { self?.playing = nil }
+        }
+        playing = request
+    }
+
+    func resolveEmbyFilm(for task: InboxTask, client: InboxClient, session: BeachSession?) async throws
+        -> (task: InboxTask, film: Film?) {
+        guard self.client === client, session?.erased != true else { throw CancellationError() }
+        let current = try await client.refreshingEmbyID(for: task)
+        guard self.client === client, session?.erased != true else { throw CancellationError() }
+        let film = try await session?.inboxFilm(for: current)
+        guard self.client === client, session?.erased != true, !Task.isCancelled else { throw CancellationError() }
+        return (current, film)
+    }
+
     func playInEmby(_ task: InboxTask, client: InboxClient, session: BeachSession?, automatic: Bool = false,
                     shouldContinue: () -> Bool = { true }, dismissInbox: () -> Void) async throws {
         guard self.client === client, !Task.isCancelled, shouldContinue() else { throw CancellationError() }
@@ -109,17 +143,21 @@ final class InboxCoordinator {
         let request = UUID()
         playbackRequest = request
         defer { if playbackRequest == request { playbackRequest = nil } }
-        let match = try await session?.inboxFilm(for: task)
-        guard playbackRequest == request, self.client === client, !Task.isCancelled, shouldContinue() else {
+        let previous = session?.playerID
+        let (current, match) = try await resolveEmbyFilm(for: task, client: client, session: session)
+        guard playbackRequest == request, session?.playerID == previous, self.client === client,
+              !Task.isCancelled, shouldContinue() else {
             throw CancellationError()
         }
         guard let session, !session.erased, let match else {
-            let code = task.embyCode.isEmpty ? task.title : task.embyCode
-            throw BeachError("该片已在 Emby（\(code)），当前 Emby 库未找到对应影片")
+            guard session?.client.emby != nil else { throw BeachError("请先连接 Emby 媒体库。") }
+            let code = current.lookupCode.isEmpty ? current.title : current.lookupCode
+            throw BeachError("当前 Emby 库未找到对应影片（\(code)），请在扫描完成后重试。")
         }
+        playing = nil
         await session.stopActivePlayback()
         guard playbackRequest == request, self.client === client, !session.erased, !Task.isCancelled,
-              shouldContinue() else {
+              session.playerID == previous, session.playing == nil, shouldContinue() else {
             throw CancellationError()
         }
         dismissInbox()

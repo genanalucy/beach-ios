@@ -33,6 +33,7 @@ extension Color {
 private struct RootView: View {
     @AppStorage("beach.connection.revision") private var connectionRevision = ""
     @State private var inbox = InboxCoordinator()
+    @State private var inboxPath: [InboxRoute] = []
     @State private var session: BeachSession?
     @State private var switching = false
     @State private var initialized = false
@@ -63,14 +64,16 @@ private struct RootView: View {
             get: { session == nil && !switching && (initialized || error != nil) && inbox.showingInbox },
             set: { inbox.showingInbox = $0 }
         ), onDismiss: {
+            inboxPath.removeAll()
             if session == nil { inbox.pendingImportText = nil }
         }) {
-            NavigationStack { InboxView(isSheet: true) }
+            NavigationStack(path: $inboxPath) { InboxView(path: $inboxPath, isSheet: true) }
                 .id(inbox.importID)
                 .environment(session)
         }
         .environment(inbox)
         .onOpenURL { inbox.open($0) }
+        .onChange(of: inbox.importID) { _, _ in inboxPath.removeAll() }
         .onChange(of: connectionRevision) { _, _ in load() }
     }
 
@@ -78,10 +81,12 @@ private struct RootView: View {
         guard !switching else { return }
         guard let previous = session else { openCurrentAccount(); return }
         switching = true
+        inbox.closePlayback()
         previous.retire()
         session = nil
         Task {
             await previous.disconnect()
+            await previous.waitForPlayerTeardown()
             // Re-read after teardown so rapid switches open only the latest account.
             openCurrentAccount()
             switching = false

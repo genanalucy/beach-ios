@@ -21,6 +21,7 @@ struct InboxPlayerErrors: View {
 @MainActor
 struct InboxPlayerView: View {
     let item: InboxItem
+    private let onClose: (() -> Void)?
     @Environment(BeachSession.self) private var session: BeachSession?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
@@ -32,9 +33,16 @@ struct InboxPlayerView: View {
     @State private var loadingError: String?
     @State private var resumePosition: Double? = nil
 
-    init(item: InboxItem, stream: InboxStream) {
+    init(item: InboxItem, stream: InboxStream, onClose: (() -> Void)? = nil) {
         self.item = item
+        self.onClose = onClose
         _currentStream = State(initialValue: stream)
+    }
+
+    private var allowFloating: Bool { onClose != nil && session != nil }
+
+    private func close() {
+        if let onClose { onClose() } else { dismiss() }
     }
 
     private var polling: Bool { phase == .active && item.task.needsRefresh }
@@ -42,11 +50,16 @@ struct InboxPlayerView: View {
     private var film: Film {
         let task = item.task
         let metadata = task.metadata
-        return Film(id: beachID("inbox:\(task.id)"), name: task.videoFilename.isEmpty ? task.title : task.videoFilename,
+        let key = "inbox:\(task.id)"
+        let source = BeachSource(id: key, library: "链接", itemID: key, mediaID: key,
+                                 name: task.title, width: nil, height: nil,
+                                 duration: metadata.runtimeSeconds.map { Double($0) }, ltx: false, strm: true)
+        return Film(id: beachID(key), name: task.videoFilename.isEmpty ? task.title : task.videoFilename,
                     catalogTitle: task.title, originalTitle: metadata.originalTitle, location: nil, isStrm: true,
-                    duration: metadata.runtimeSeconds.map { Double($0) }, coverKey: nil, hasThumb: nil,
+                    duration: source.duration, coverKey: nil, hasThumb: nil,
                     hasLocalPoster: nil, tags: metadata.tags, performers: metadata.actors, code: metadata.code,
-                    studio: metadata.studio, releaseDate: metadata.releaseDate ?? metadata.year, series: metadata.series)
+                    studio: metadata.studio, releaseDate: metadata.releaseDate ?? metadata.year, series: metadata.series,
+                    embySources: [source])
     }
 
     var body: some View {
@@ -56,11 +69,11 @@ struct InboxPlayerView: View {
                            embyRoute: nil, canFallback: false, onFallback: { _ in }, startAt: resumePosition ?? 0,
                            onProgress: { position, _, completed, _, _, _ in
                                resumePosition = completed ? 0 : position
-                           }, onClose: { dismiss() }, onRetry: retry, allowSegments: false, onBypass: {},
+                           }, onClose: close, onRetry: retry, allowSegments: false, onBypass: {},
                            routeAction: nil, onSwitchRoute: {}, orientation: orientation,
                            onSelect: { _, _, _, _ in }, onStop: { _ in },
                            customUserAgent: currentStream.userAgent, inboxItem: item,
-                           pendingStart: resumePosition)
+                           pendingStart: resumePosition, allowFloating: allowFloating)
                     .id(attempt)
             } else {
                 Color.black.ignoresSafeArea()
@@ -74,28 +87,29 @@ struct InboxPlayerView: View {
                         VStack(spacing: 12) {
                             Button("重试", action: retry)
                                 .disabled(item.busy || item.deleted || !item.task.playable)
-                            InboxTaskActions(item: item, onDeleted: { dismiss() })
+                            InboxTaskActions(item: item, onDeleted: close)
                                 .buttonStyle(.bordered)
                         }
                     }
                 } else {
                     PlaybackLoading(direct: true, stage: .resolving)
                 }
-                Button("退出播放", systemImage: "xmark") { dismiss() }
+                Button("退出播放", systemImage: "xmark", action: close)
                     .disabled(item.busy)
                     .labelStyle(.iconOnly).padding()
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .tint(.white)
         .interactiveDismissDisabled()
-        .playerOrientation(orientation, entry: entry)
+        .playerOrientation(orientation, entry: entry, enabled: !allowFloating || session?.playerMode == .fullScreen)
         .task(id: attempt) { await start() }
         .task(id: polling) { if polling { await item.poll() } }
     }
 
     private func retry() {
+        if allowFloating { session?.playerMode = .fullScreen }
         readyToPlay = false
         loadingError = nil
         attempt += 1
@@ -111,9 +125,8 @@ struct InboxPlayerView: View {
                 guard !Task.isCancelled, !item.deleted else { return }
                 currentStream = refreshed
             }
-            // Wait for both NowPlaying and its engine to finish tearing down.
-            await session?.stopActivePlayback()
-            guard !Task.isCancelled, !item.deleted else { return }
+            if attempt > 0 { await session?.waitForPlayerTeardown() }
+            guard !Task.isCancelled, !item.deleted, session?.erased != true, session?.playing == nil else { return }
             readyToPlay = true
         } catch {
             if !Task.isCancelled { loadingError = readableError(error) }

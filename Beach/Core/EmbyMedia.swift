@@ -80,6 +80,13 @@ extension EmbyStore {
         return try result.get()
     }
 
+    func inboxPoster(id: String) async throws -> Data {
+        guard !id.isEmpty, !id.contains("/"), id != ".", id != ".." else {
+            throw BeachError("Emby 项目标识无效。")
+        }
+        return try await mediaRequest { try await $0.image(id: id, width: 400) }
+    }
+
     // A newly imported item may be playable before the next library scan.
     func resolveInboxItem(_ item: String) async throws {
         guard !item.contains("/") else { throw BeachError("Emby 项目标识无效。") }
@@ -268,6 +275,15 @@ extension EmbyStore {
     }
 
     func discoverSources(for id: Int, matching sourceID: String? = nil) async throws -> Film {
+        let (item, snapshot) = try await sourceDiscovery(for: id, matching: sourceID)
+        guard snapshot.playbackSources.contains(where: { $0.itemID == item }) else {
+            throw BeachError("当前 Emby 版本没有可播放的片源。")
+        }
+        return snapshot
+    }
+
+    // Only the item actually queried is authoritative, even on a grouped card.
+    func sourceDiscovery(for id: Int, matching sourceID: String? = nil) async throws -> (item: String, film: Film) {
         try checkMediaAccess()
         let item: String
         if let sourceID {
@@ -280,6 +296,12 @@ extension EmbyStore {
             guard let primary = primary(id) else { throw BeachError("影片不可用") }
             item = primary.itemID
         }
+        // Browsing and explicit checks can share one request, but only an
+        // explicit check consumes an empty snapshot. Keep the index intact.
+        return (item, try await sourceSnapshot(for: id, item: item))
+    }
+
+    private func sourceSnapshot(for id: Int, item: String) async throws -> Film {
         // Rebuilding the library can move an item to another film while
         // PlaybackInfo is in flight. Its result belongs to the original card.
         if let current = sourceLookups[item], current.filmID == id,
@@ -301,18 +323,22 @@ extension EmbyStore {
     private func fetchSources(for id: Int, item: String, epoch: Int) async throws -> Film {
         try checkMediaAccess()
         guard generation == epoch else { throw CancellationError() }
-        let info = try await api.playbackInfo(id: item, forPlayback: false)
+        let info = try await api.playbackInfo(id: item, forPlayback: false, allowEmpty: true)
         try checkMediaAccess()
-        guard epoch == generation, let index = groups[id]?.firstIndex(where: { $0.movie.id == item }) else {
+        guard epoch == generation, var rows = groups[id], rows.contains(where: { $0.movie.id == item }) else {
             throw CancellationError()
         }
-        guard !info.sources.isEmpty else {
-            throw BeachError("当前 Emby 没有可用片源。")
+        if info.sources.isEmpty {
+            guard let card = cards[id] else { throw BeachError("影片不可用") }
+            return card.applyingItemSources([item: []])
         }
-        groups[id]?[index].movie.replaceSources(info.sources)
-        guard !groups[id]![index].movie.sources.isEmpty else {
-            throw BeachError("当前 Emby 没有可用片源。")
+        // An item can be indexed in multiple libraries. Projecting even one
+        // stale copy would put its withdrawn versions back on the card.
+        for index in rows.indices where rows[index].movie.id == item {
+            rows[index].movie.replaceSources(info.sources)
         }
+        groups[id] = rows
+        details[item]?.replaceSources(info.sources)
         project(id)
         guard let film = cards[id] else { throw BeachError("影片不可用") }
         return film

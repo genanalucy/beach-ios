@@ -4,7 +4,8 @@ import Combine
 
 struct FrameBrowser: View {
     @AppStorage(FrameTimeline.enabledKey) private var fullTimeline = FrameTimeline.enabledByDefault
-    @Environment(BeachSession.self) private var session
+    @Environment(BeachSession.self) private var session: BeachSession?
+    @Environment(InboxCoordinator.self) private var inbox: InboxCoordinator?
     @Environment(\.scenePhase) private var phase
     @StateObject private var reader = FrameBrowserReader()
     let film: Film
@@ -12,6 +13,8 @@ struct FrameBrowser: View {
     let url: URL
     let direct: Bool
     let timeline: FrameTimeline
+    var userAgent: String? = nil
+    var allowSaving = true
     var playback: Playback? = nil
     var reload: (() -> Void)? = nil
     let jump: (Double) -> Void
@@ -21,7 +24,8 @@ struct FrameBrowser: View {
     @State private var current: Int?
 
     private var canRead: Bool {
-        fullTimeline && phase == .active && (playback != nil || session.playing == nil || session.playerMode != .fullScreen)
+        guard fullTimeline, phase == .active, session?.waitingForPlayerTeardown != true else { return false }
+        return playback != nil || session?.playerMode != .fullScreen || (session?.playing == nil && inbox?.playing == nil)
     }
 
     var body: some View {
@@ -32,7 +36,9 @@ struct FrameBrowser: View {
                 if !reader.failed.isEmpty {
                     Button("重试", systemImage: "arrow.clockwise") {
                         if let reload { reload() }
-                        else if canRead { reader.retry(timeline, url: url, direct: direct) }
+                        else if canRead {
+                            reader.retry(timeline, url: url, direct: direct, userAgent: userAgent, session: session)
+                        }
                     }
                 }
                 if playback != nil {
@@ -55,7 +61,7 @@ struct FrameBrowser: View {
                     .padding(.horizontal).padding(.bottom, 8)
             }
             FrameGrid(reader: reader, current: current, timeline: timeline, follow: $follow,
-                      saved: saved, jump: jump, save: save)
+                      saved: saved, jump: jump, save: allowSaving && session != nil ? save : nil)
         }
         .navigationTitle("全片画面")
         .navigationBarTitleDisplayMode(.inline)
@@ -65,7 +71,7 @@ struct FrameBrowser: View {
             if current != index { current = index }
         }
         .task(id: canRead) {
-            if canRead { reader.start(timeline, url: url, direct: direct) }
+            if canRead { reader.start(timeline, url: url, direct: direct, userAgent: userAgent, session: session) }
             else { reader.stop() }
         }
         .onDisappear { reader.stop() }
@@ -75,7 +81,7 @@ struct FrameBrowser: View {
     }
 
     private func save(_ index: Int) {
-        guard saved.insert(index).inserted else { return }
+        guard allowSaving, let session, saved.insert(index).inserted else { return }
         let time = reader.times[index] ?? timeline.seconds(at: index)
         let mark = ViewingMark(id: UUID(), date: Date(), filmID: film.id, sourceID: source.id,
                                title: film.title, position: time)
@@ -100,7 +106,7 @@ private struct FrameGrid: View {
     @Binding var follow: Bool
     let saved: Set<Int>
     let jump: (Double) -> Void
-    let save: (Int) -> Void
+    let save: ((Int) -> Void)?
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -157,8 +163,10 @@ private struct FrameGrid: View {
         .accessibilityLabel("从 \(timestamp) 播放")
         .contextMenu {
             Button("从这里播放", systemImage: "play.fill") { jump(seconds) }
-            Button(saved.contains(index) ? "已收藏" : "收藏精彩时刻", systemImage: "bookmark") { save(index) }
-                .disabled(saved.contains(index))
+            if let save {
+                Button(saved.contains(index) ? "已收藏" : "收藏精彩时刻", systemImage: "bookmark") { save(index) }
+                    .disabled(saved.contains(index))
+            }
         }
     }
 }

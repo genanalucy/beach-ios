@@ -26,8 +26,30 @@ struct FilmDetail: View {
     @AppStorage("beach.play.resume") private var resumePlayback = true
     @AppStorage("beach.play.prepare") private var prepare = true
     @State private var preparedSource: String?
+    @State private var checkedSourceID: String?
 
-    private var film: Film { session.displayed(manualChoice ?? loaded ?? initial) }
+    private var pinnedSelection: Film? {
+        manualChoice ?? (initial.explicitSource == true ? initial : nil)
+    }
+    private var checkingSource: Bool {
+        session.client.emby != nil && pinnedSelection?.sourceKey != checkedSourceID && pinnedSelection != nil
+    }
+
+    // A cached card can still list a withdrawn version. Only the refreshed
+    // card or a new choice made on the current card can authorize playback.
+    private var selectedDetail: Film? {
+        let card = session.displayed(loaded ?? initial)
+        guard let pinnedSelection else { return card }
+        guard !checkingSource else { return nil }
+        return card.preservingExplicitSource(from: pinnedSelection)
+    }
+    private var film: Film {
+        selectedDetail ?? session.displayed(loaded ?? initial)
+    }
+    private var preloadSourceID: String? {
+        guard selectedDetail != nil else { return nil }
+        return BeachSource.shouldAsk && initial.explicitSource != true ? manualChoice?.sourceKey : film.selectedSource?.id
+    }
     private var duration: Double? {
         if film.state.duration > 0 { return film.state.duration }
         if let length = film.duration, length > 0 { return length }
@@ -43,8 +65,19 @@ struct FilmDetail: View {
                     .textSelection(.enabled).padding(.horizontal)
                     .onDisappear { showTitle = true }
                     .onAppear { showTitle = false }
-                primaryAction
-                if let source = film.selectedSource {
+                if checkingSource && failure == nil {
+                    ProgressView("正在核对片源…").padding(.horizontal)
+                } else if selectedDetail == nil {
+                    Label("所选片源已不可用。", systemImage: "play.slash")
+                        .foregroundStyle(.secondary).padding(.horizontal)
+                    if !checkingSource && !film.playbackSources.isEmpty {
+                        Button("重新选择片源", systemImage: "rectangle.stack") { choosingSource = true }
+                            .padding(.horizontal)
+                    }
+                } else {
+                    primaryAction
+                }
+                if selectedDetail != nil, let source = film.selectedSource {
                     Button { choosingSource = true } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "rectangle.stack")
@@ -61,7 +94,7 @@ struct FilmDetail: View {
                     }.padding(.horizontal)
                 }
                 HStack(spacing: 20) {
-                    if fullTimeline, film.selectedSource != nil, film.playable {
+                    if fullTimeline, selectedDetail != nil, film.selectedSource != nil, film.playable {
                         Button("全片画面", systemImage: "rectangle.grid.2x2") {
                             if BeachSource.shouldAsk && manualChoice == nil {
                                 previewAfterSelection = true
@@ -143,7 +176,7 @@ struct FilmDetail: View {
             case .history: watchHistory
             case .playlists: Playlists(film: film)
             case .frames:
-                if fullTimeline, let source = film.selectedSource {
+                if fullTimeline, selectedDetail != nil, let source = film.selectedSource {
                     FilmFramePreview(film: film, source: source, duration: source.duration ?? duration ?? 0)
                         .id(source.id)
                 }
@@ -156,16 +189,19 @@ struct FilmDetail: View {
             if fullTimeline && previewAfterSelection && manualChoice != nil { destination = .frames }
             previewAfterSelection = false
         }) {
-            SourceChooser(film: film, current: film.selectedSource?.id, position: nil,
+            SourceChooser(film: film, current: selectedDetail == nil ? nil : film.selectedSource?.id, position: nil,
+                          checkingSource: checkingSource, discoverVersions: pinnedSelection == nil,
                           cancel: { choosingSource = false }) { selected in
+                guard !checkingSource,
+                      let selected = session.displayed(selected)
+                        .preservingExplicitSource(from: selected) else { return }
                 // A split can move this version to a different detail page.
                 // Clearing the one-play choice must not jump back to its sibling.
-                if selected.id != (loaded ?? initial).id {
-                    var card = selected
-                    card.explicitSource = nil
-                    loaded = session.displayed(card)
-                    failure = nil
-                }
+                var card = selected
+                card.explicitSource = nil
+                loaded = session.displayed(card)
+                checkedSourceID = selected.sourceKey
+                failure = nil
                 manualChoice = selected
                 choosingSource = false
             }
@@ -173,7 +209,8 @@ struct FilmDetail: View {
         .onChange(of: fullTimeline) { _, enabled in
             if !enabled && destination == .frames { destination = nil }
         }
-        .task(id: BeachSource.shouldAsk ? manualChoice?.sourceKey : film.selectedSource?.id) {
+        .task(id: preloadSourceID) {
+            guard selectedDetail != nil else { return }
             await preload(film)
         }
         .task(id: session.revision) { await load() }
@@ -203,10 +240,11 @@ struct FilmDetail: View {
 
     private var primaryAction: some View {
         Button {
+            guard selectedDetail != nil else { return }
             if film.playable {
                 preparedSource = film.selectedSource?.id ?? "film:\(film.id)"
                 session.playing = film
-                manualChoice = nil
+                if initial.explicitSource != true { manualChoice = nil }
             } else { session.notice = "当前影片没有可播放的片源。" }
         } label: {
             Rectangle().fill(.black).aspectRatio(1.5, contentMode: .fit)
@@ -378,6 +416,10 @@ struct FilmDetail: View {
 
     private func load() async {
         let id = film.id
+        let selection = pinnedSelection
+        let pinned = selection?.playbackSources.first { $0.id == selection?.sourceKey }
+        checkedSourceID = nil
+        failure = nil
         if loaded == nil, let cached = await session.cache.detail(id: initial.id) {
             var item = await session.queue.overlay(cached)
             guard !Task.isCancelled, film.id == id else { return }
@@ -385,14 +427,20 @@ struct FilmDetail: View {
             loaded = item
         }
         do {
-            let detail = try await session.detail(id: id)
-            guard !Task.isCancelled, film.id == id else { return }
-            await session.cache.remember(detail)
+            let detail = try await session.detail(id: id, pinnedSource: pinned)
+            guard !Task.isCancelled, pinnedSelection?.sourceKey == selection?.sourceKey,
+                  film.id == id || film.id == detail.id else { return }
+            if pinned == nil || !detail.playbackSources.isEmpty { await session.cache.remember(detail) }
             let item = await session.queue.overlay(detail)
-            guard !Task.isCancelled, film.id == id else { return }
+            guard !Task.isCancelled, pinnedSelection?.sourceKey == selection?.sourceKey,
+                  film.id == id || film.id == detail.id else { return }
             loaded = item
+            checkedSourceID = selection?.sourceKey
             failure = nil
-        } catch { if !Task.isCancelled, film.id == id { failure = readableError(error) } }
+        } catch {
+            guard !Task.isCancelled, film.id == id, pinnedSelection?.sourceKey == selection?.sourceKey else { return }
+            failure = readableError(error)
+        }
     }
 }
 

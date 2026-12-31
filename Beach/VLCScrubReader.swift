@@ -7,13 +7,15 @@ import UIKit
 final class VLCScrubReader {
     private let url: URL
     private let direct: Bool
+    private let userAgent: String?
     private var decoder: PreviewDecoder?
     private static var draining: Task<Void, Never>?
     private var serial = 0
 
-    init(url: URL, direct: Bool) {
+    init(url: URL, direct: Bool, userAgent: String? = nil) {
         self.url = url
         self.direct = direct
+        self.userAgent = userAgent
     }
 
     func image(seconds: Double, duration: Double) async -> UIImage? {
@@ -32,9 +34,9 @@ final class VLCScrubReader {
         defer {
             if serial == ticket && !captured { stop() }
         }
-        let before = await session.run { [url, direct] session in
+        let before = await session.run { [url, direct, userAgent] session in
             let reuse = session.player != nil
-            let player = session.player ?? session.open(url: url, direct: direct, at: target)
+            let player = session.player ?? session.open(url: url, direct: direct, userAgent: userAgent, at: target)
             let count = player.media?.statistics.displayedPictures ?? 0
             player.play()
             if reuse { player.time = VLCTime(int: Int32(min(target * 1000, Double(Int32.max)))) }
@@ -63,12 +65,13 @@ final class VLCScrubReader {
         return nil
     }
 
-    func stop() {
+    func stop(completion: (@MainActor () -> Void)? = nil) {
         serial &+= 1
+        defer { Self.whenStopped(completion) }
         guard let session = decoder else { return }
         decoder = nil
         let previous = Self.draining
-        Self.draining = Task {
+        Self.draining = Task { @MainActor in
             await session.run { $0.player?.stop() }
             // VLCKit updates its cached state on the main queue. A failed open
             // may never emit stopped, so bound the wait and release off-main.
@@ -82,6 +85,16 @@ final class VLCScrubReader {
             }
             session.surface = nil
             await previous?.value
+        }
+    }
+
+    // A failed read or a prior stop may already have detached the decoder.
+    static func whenStopped(_ completion: (@MainActor () -> Void)?) {
+        guard let completion else { return }
+        guard let draining else { completion(); return }
+        Task { @MainActor in
+            await draining.value
+            completion()
         }
     }
 }
@@ -113,7 +126,7 @@ private final class PreviewDecoder: @unchecked Sendable {
         }
     }
 
-    func open(url: URL, direct: Bool, at seconds: Double) -> VLCMediaPlayer {
+    func open(url: URL, direct: Bool, userAgent: String?, at seconds: Double) -> VLCMediaPlayer {
         let player = VLCMediaPlayer()
         let media = VLCMedia(url: url)
         media.addOption(":no-audio")
@@ -121,7 +134,7 @@ private final class PreviewDecoder: @unchecked Sendable {
         media.addOption(":network-caching=180")
         media.addOption(":start-time=\(seconds)")
         if direct {
-            media.addOption(":http-user-agent=\(RedirectTarget.playbackUserAgent)")
+            media.addOption(":http-user-agent=\(userAgent ?? RedirectTarget.playbackUserAgent)")
         }
         player.drawable = surface
         player.media = media

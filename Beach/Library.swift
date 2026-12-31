@@ -9,7 +9,8 @@ struct Library: View {
     @Environment(\.scenePhase) private var phase
     @State private var started = false
     @State private var selectedTab: LibraryTab = .home
-    @State private var linksPath: [String] = []
+    @State private var linksPath: [InboxRoute] = []
+    @State private var readyPlayerID: UUID?
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -19,7 +20,7 @@ struct Library: View {
             NavigationStack { BrowseFilms() }
                 .tabItem { Label("资料库", systemImage: "rectangle.stack.fill") }
                 .tag(LibraryTab.library)
-            NavigationStack(path: $linksPath) { InboxView() }
+            NavigationStack(path: $linksPath) { InboxView(path: $linksPath) }
                 .tabItem { Label("链接", systemImage: "link") }
                 .tag(LibraryTab.links)
             NavigationStack { PersonalLibrary() }
@@ -33,12 +34,28 @@ struct Library: View {
         .onChange(of: inbox.pendingImportText, initial: true) { _, text in
             if text != nil { openLinks() }
         }
-        .accessibilityHidden(session.playing != nil && session.playerMode == .fullScreen)
+        .accessibilityHidden((session.playing != nil || inbox.playing != nil) && session.playerMode == .fullScreen)
         .overlay {
             if let film = session.playing {
-                NowPlaying(session: session, film: film)
-                    .id(session.playerID)
+                if readyPlayerID == session.playerID {
+                    NowPlaying(session: session, film: film)
+                        .id(session.playerID)
+                }
+            } else if let request = inbox.playing {
+                InboxPlayerView(item: request.item, stream: request.stream, onClose: {
+                    if inbox.playing?.id == request.id { inbox.closePlayback() }
+                })
+                .id(inbox.playerID)
             }
+        }
+        .task(id: session.playing == nil ? nil : session.playerID) {
+            guard session.playing != nil, !Task.isCancelled else { return }
+            let id = session.playerID
+            inbox.closePlayback()
+            // Wait before mounting NowPlaying, which registers a token of its own.
+            await session.waitForPlayerTeardown()
+            guard !Task.isCancelled, !session.erased, session.playerID == id, session.playing != nil else { return }
+            readyPlayerID = id
         }
         .sheet(isPresented: $session.editingServer) {
             if let store = session.client.emby {

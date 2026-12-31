@@ -438,7 +438,7 @@ struct EmbyClient {
     }
 
     func playbackInfo(id: String, sourceID: String? = nil, forPlayback: Bool = true,
-                      retainRemoteURL: Bool = false) async throws -> EmbyPlayback {
+                      retainRemoteURL: Bool = false, allowEmpty: Bool = false) async throws -> EmbyPlayback {
         var body: EmbyJSON = ["UserId":account.userID, "EnableDirectPlay":true, "EnableDirectStream":true,
                               "EnableTranscoding":false, "AutoOpenLiveStream":false, "IsPlayback":forPlayback]
         if let sourceID, !sourceID.isEmpty { body["MediaSourceId"] = sourceID }
@@ -447,7 +447,9 @@ struct EmbyClient {
         let sources = data.rows("MediaSources").compactMap {
             EmbySource($0, retainRemoteURL: forPlayback || retainRemoteURL)
         }
-        guard !sources.isEmpty else { throw BeachError("当前 Emby 版本没有可播放的片源。") }
+        guard !sources.isEmpty || (allowEmpty && (data["MediaSources"] as? [Any])?.isEmpty == true) else {
+            throw BeachError("当前 Emby 版本没有可播放的片源。")
+        }
         return EmbyPlayback(sources: sources, sessionID: data.string("PlaySessionId") ?? UUID().uuidString)
     }
 

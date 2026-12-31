@@ -3,6 +3,43 @@ import Foundation
 extension Film {
     var playbackSources: [BeachSource] { embySources ?? [] }
 
+    // Apply after displayingEmby. Each PlaybackInfo covers only its own item,
+    // and a checked item must still belong to this group after a regroup.
+    func applyingItemSources(_ checked: [String: [BeachSource]]) -> Film {
+        guard !checked.isEmpty, playbackSources.contains(where: { checked[$0.itemID] != nil }) else { return self }
+        var replaced = Set<String>()
+        var sources: [BeachSource] = []
+        var card = self
+        for source in playbackSources {
+            guard let versions = checked[source.itemID] else {
+                sources.append(source)
+                continue
+            }
+            guard replaced.insert(source.itemID).inserted else { continue }
+            sources.append(contentsOf: versions)
+            for version in versions where sourceStates?[version.id] == nil {
+                guard var state = sourceStates?[source.id] else { continue }
+                if let duration = version.duration, duration > 0 {
+                    state.duration = duration
+                    state.leaveRatio = state.position / duration
+                }
+                card.sourceStates?[version.id] = state
+            }
+        }
+        let ids = Set(sources.map(\.id))
+        card.embySources = sources
+        card.sourceStates = card.sourceStates?.filter { ids.contains($0.key) }
+        if let sourceKey, !ids.contains(sourceKey) {
+            card.sourceKey = nil
+            card.explicitSource = nil
+            if let next = card.selectedSource {
+                card.sourceKey = next.id
+                if let state = card.sourceStates?[next.id] { card.state = state }
+            }
+        }
+        return card
+    }
+
     var selectedSource: BeachSource? {
         if let key = sourceKey, let match = playbackSources.first(where: { $0.id == key }) { return match }
         return BeachSource.preferred(in: playbackSources, last: nil)
@@ -15,6 +52,15 @@ extension Film {
         copy.explicitSource = true
         if let state = sourceStates?[source.id] { copy.state = state }
         return copy
+    }
+
+    // A group card carries the account default. Never use selectedSource's
+    // preferred-version fallback when restoring a specific version.
+    func preservingExplicitSource(from selection: Film) -> Film? {
+        guard selection.explicitSource == true else { return self }
+        guard let key = selection.sourceKey,
+              let source = playbackSources.first(where: { $0.id == key }) else { return nil }
+        return selecting(source)
     }
 
     func displayingEmby(_ updated: Film?) -> Film {

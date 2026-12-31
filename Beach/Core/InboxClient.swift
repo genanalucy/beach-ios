@@ -206,6 +206,12 @@ struct InboxTask: Identifiable, Codable, Sendable {
     var embyCode: String { rawEmbyCode ?? "" }
     var embyTitle: String { rawEmbyTitle ?? "" }
     public var isInEmby: Bool { status == "in_emby" || !embyItemId.isEmpty }
+    var isInLibrary: Bool { isInEmby || status == "promoted" }
+    var canQuickPlay: Bool { playable || isInLibrary }
+    var lookupCode: String {
+        let code = embyCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        return code.isEmpty ? (metadata.code ?? "") : code
+    }
 
     var title: String {
         [metadata.title, embyTitle, displayName, videoFilename, embyCode]
@@ -214,13 +220,13 @@ struct InboxTask: Identifiable, Codable, Sendable {
     }
 
     var statusLabel: String {
+        if status == "promoted" { return "已转入 Emby" }
         if isInEmby { return "已在 Emby" }
         switch status {
         case "queued": return "排队中"
         case "offlining": return "离线中 \(Int(offlineProgress))%"
         case "generating_strm": return "生成 STRM"
         case "promoting": return promotionFailed ? "转入失败" : "转入中"
-        case "promoted": return "已转入 Emby"
         case "failed": return "失败"
         default:
             switch scrapeStatus {
@@ -236,7 +242,7 @@ struct InboxTask: Identifiable, Codable, Sendable {
     var promotionFailed: Bool { !isInEmby && status == "promoting" && !errorMessage.isEmpty }
     var canRescrape: Bool { playable && scrapeStatus != "scraping" && scrapeStatus != "pending" }
     var needsRefresh: Bool {
-        if isInEmby { return false }
+        if isInLibrary { return false }
         if status == "promoting" { return !promotionFailed }
         return importing || scrapeStatus == "scraping" || (playable && scrapeStatus == "pending")
     }
@@ -249,7 +255,7 @@ struct InboxTask: Identifiable, Codable, Sendable {
         case .all: included = true
         case .pending: included = !isInEmby && (status == "playable" || status == "ready")
         case .importing: included = importing || (!isInEmby && status == "promoting" && !promotionFailed)
-        case .imported: included = isInEmby || status == "promoted"
+        case .imported: included = isInLibrary
         case .failed: included = !isInEmby && (status == "failed" || promotionFailed)
         }
         guard included else { return false }
@@ -288,18 +294,21 @@ struct InboxTask: Identifiable, Codable, Sendable {
 }
 
 extension EmbyStore {
-    func inboxFilm(itemId: String, code: String) async throws -> Film? {
+    func inboxFilm(itemId: String, code: String, home: [Film] = []) async throws -> Film? {
         if missingIndex { try? await hydrate() }
         guard !erased, !Task.isCancelled else { throw CancellationError() }
         if !itemId.isEmpty {
             if itemGroups[itemId] == nil { try await resolveInboxItem(itemId) }
             guard !erased, !Task.isCancelled else { throw CancellationError() }
-            if let group = itemGroups[itemId], let card = cards[group] {
+            // resolveInboxItem returns without registering an item only on HTTP 404.
+            if let group = itemGroups[itemId] {
+                guard let card = cards[group] else { return nil }
                 return InboxTask.matchEmbyFilm(in: [card], itemId: itemId, code: "")
             }
         }
         guard !code.isEmpty else { return nil }
         return InboxTask.matchEmbyFilm(in: all, itemId: "", code: code)
+            ?? InboxTask.matchEmbyFilm(in: home, itemId: "", code: code)
     }
 }
 
@@ -346,8 +355,8 @@ enum InboxTaskAction: Sendable {
 
     func allows(_ task: InboxTask) -> Bool {
         switch self {
-        case .promote: task.canPromote && !task.isInEmby
-        case .rescrape: task.canRescrape && !task.isInEmby
+        case .promote: task.canPromote && !task.isInLibrary
+        case .rescrape: task.canRescrape && !task.isInLibrary
         case .delete: task.canDelete && task.status != "promoting" && task.status != "promoted"
         }
     }
@@ -556,6 +565,16 @@ final class InboxClient: Sendable {
 
     func task(id: String) async throws -> InboxTask {
         try await json(taskPath(id))
+    }
+
+    // GET of a newly promoted task asks the companion to backfill its Emby ID.
+    func refreshingEmbyID(for original: InboxTask) async throws -> InboxTask {
+        try Task.checkCancellation()
+        guard original.status == "promoted", original.embyItemId.isEmpty else { return original }
+        let refreshed = try? await task(id: original.id)
+        try Task.checkCancellation()
+        guard let refreshed, refreshed.id == original.id, refreshed.isInLibrary else { return original }
+        return refreshed
     }
 
     func stream(id: String, userAgent: String = "Beach-iOS/1.1") async throws -> InboxStream {

@@ -79,6 +79,19 @@ struct InboxSettingsView: View {
     }
 }
 
+enum InboxRoute: Hashable {
+    case task(String)
+    case film(Film)
+
+    // Film is Equatable. Keep the full snapshot for FilmDetail without hashing its mutable metadata.
+    func hash(into hasher: inout Hasher) {
+        switch self {
+        case .task(let id): hasher.combine(id)
+        case .film(let film): hasher.combine(film.id)
+        }
+    }
+}
+
 @MainActor
 struct InboxView: View {
     @Environment(InboxCoordinator.self) private var inbox
@@ -91,7 +104,8 @@ struct InboxView: View {
     @State private var submission: String?
     @State private var pendingPlayID: String?
     @State private var quickPlay: InboxTask?
-    @State private var playback: InboxPlaybackRequest?
+    @State private var localPlayback: InboxPlaybackRequest?
+    @State private var opening: DetailRequest?
     @State private var settings = false
     @State private var options = InboxListOptions()
     @State private var items: [InboxTask] = []
@@ -110,7 +124,15 @@ struct InboxView: View {
     @State private var progress: String?
     @State private var result: String?
     @FocusState private var editing: Bool
+    @Binding var path: [InboxRoute]
     var isSheet = false
+
+    private struct DetailRequest {
+        let id = UUID()
+        let task: InboxTask
+        let client: InboxClient
+        let importID: UUID
+    }
 
     private var busy: Bool { progress != nil || submission != nil || quickPlay != nil }
 
@@ -120,7 +142,8 @@ struct InboxView: View {
     }
 
     private var canPoll: Bool {
-        phase == .active && playback == nil && !settings && !busy && confirmation == nil
+        phase == .active && localPlayback == nil && !settings && !busy && confirmation == nil
+            && (inbox.playing == nil || session?.playerMode != .fullScreen)
             && inbox.client != nil && historyClientID == inbox.client?.id
     }
 
@@ -137,12 +160,18 @@ struct InboxView: View {
             .toolbar { toolbar }
             .safeAreaInset(edge: .bottom) { bottomBar }
             .interactiveDismissDisabled(progress != nil)
-            .navigationDestination(for: String.self) { id in
-                if let client = inbox.client, client.id == historyClientID,
-                   let task = items.first(where: { $0.id == id }) {
-                    InboxDetailView(task: task, client: client, onEmbyPlay: dismissInbox)
-                } else {
-                    ContentUnavailableView("链接已失效", systemImage: "link")
+            .navigationDestination(for: InboxRoute.self) { route in
+                switch route {
+                case .film(let film):
+                    FilmDetail(initial: film)
+                case .task(let id):
+                    if let client = inbox.client, client.id == historyClientID,
+                       let task = items.first(where: { $0.id == id }) {
+                        InboxDetailView(task: task, client: client, isSheet: isSheet,
+                                        onEmbyPlay: dismissInbox, onFilm: { path.append(.film($0)) })
+                    } else {
+                        ContentUnavailableView("链接已失效", systemImage: "link")
+                    }
                 }
             }
             .sheet(isPresented: $settings) {
@@ -155,8 +184,14 @@ struct InboxView: View {
                         }
                 }
             }
-            .fullScreenCover(item: $playback, onDismiss: { Task { await refresh() } }) { request in
+            .fullScreenCover(item: $localPlayback, onDismiss: { Task { await refresh() } }) { request in
                 InboxPlayerView(item: request.item, stream: request.stream)
+            }
+            .onChange(of: inbox.playing?.id) { _, id in
+                if id == nil, path.isEmpty { refreshNonce &+= 1 }
+            }
+            .task(id: opening?.id) { [opening] in
+                if let opening { await resolveDetail(opening) }
             }
             .confirmationDialog("确认操作", isPresented: Binding(
                 get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
@@ -240,6 +275,7 @@ struct InboxView: View {
             }
         }
         .onDisappear {
+            opening = nil
             pendingPlayID = nil
             submission = nil
             quickPlay = nil
@@ -272,7 +308,7 @@ struct InboxView: View {
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button("选择") { select() }.disabled(items.isEmpty || busy)
-                Button("链接服务设置", systemImage: "gearshape") { settings = true }.disabled(busy)
+                Button("链接服务设置", systemImage: "gearshape") { opening = nil; settings = true }.disabled(busy)
             }
         }
     }
@@ -341,9 +377,16 @@ struct InboxView: View {
                     } label: { poster }
                         .accessibilityAddTraits(selected ? .isSelected : [])
                 } else {
-                    NavigationLink(value: task.id) { poster }
+                    Button { openDetail(task, client: client) } label: { poster }
+                        .overlay {
+                            if opening?.task.id == task.id {
+                                ProgressView().tint(.white).padding(10)
+                                    .background(.black.opacity(0.65), in: Circle())
+                                    .allowsHitTesting(false)
+                            }
+                        }
                         .overlay(alignment: .topTrailing) {
-                            if task.playable || task.isInEmby { playButton(task) }
+                            if task.canQuickPlay { playButton(task) }
                         }
                         .contextMenu { menu(task, client: client) }
                 }
@@ -354,6 +397,33 @@ struct InboxView: View {
             Button("加载更多") { Task { await refresh(more: true) } }
                 .disabled(loading || busy)
         }
+    }
+
+    private func openDetail(_ task: InboxTask, client: InboxClient) {
+        guard !busy, path.isEmpty, opening?.task.id != task.id else { return }
+        pendingPlayID = nil
+        guard task.isInLibrary, session?.client.emby != nil else {
+            opening = nil
+            path.append(.task(task.id))
+            return
+        }
+        opening = DetailRequest(task: task, client: client, importID: inbox.importID)
+    }
+
+    private func resolveDetail(_ request: DetailRequest) async {
+        guard !Task.isCancelled, opening?.id == request.id else { return }
+        defer { if opening?.id == request.id { opening = nil } }
+        let task = request.task
+        let match = try? await inbox.resolveEmbyFilm(for: task, client: request.client, session: session)
+        guard !Task.isCancelled, opening?.id == request.id, inbox.importID == request.importID,
+              inbox.client === request.client, session?.erased == false, path.isEmpty,
+              !selecting, !settings, !busy, confirmation == nil,
+              let index = items.firstIndex(where: { $0.id == task.id }),
+              items[index].isInLibrary,
+              items[index].embyItemId == task.embyItemId || items[index].embyItemId == match?.task.embyItemId else { return }
+        if let match, !match.task.embyItemId.isEmpty, task.embyItemId.isEmpty { items[index] = match.task }
+        if let film = match?.film { path.append(.film(film)) }
+        else { path.append(.task(task.id)) }
     }
 
     private func playButton(_ task: InboxTask) -> some View {
@@ -371,8 +441,11 @@ struct InboxView: View {
 
     @ViewBuilder
     private func menu(_ task: InboxTask, client: InboxClient) -> some View {
-        if task.playable || task.isInEmby {
-            Button(task.isInEmby ? "在 Emby 播放" : "播放", systemImage: "play.fill") { startPlayback(task) }
+        if task.isInLibrary {
+            Button("查看 Emby 详情", systemImage: "film") { openDetail(task, client: client) }
+        }
+        if task.canQuickPlay {
+            Button(task.isInLibrary ? "在 Emby 播放" : "播放", systemImage: "play.fill") { startPlayback(task) }
         }
         if InboxTaskAction.promote.allows(task) {
             Button("转入 Emby", systemImage: "square.and.arrow.down.on.square") {
@@ -424,6 +497,7 @@ struct InboxView: View {
     }
 
     private func select(_ id: String? = nil) {
+        opening = nil
         editing = false
         pendingPlayID = nil
         result = nil
@@ -439,6 +513,7 @@ struct InboxView: View {
 
     private func run(_ batch: InboxBatch) {
         guard !busy, inbox.client === batch.client, !batch.ids.isEmpty else { return }
+        opening = nil
         loadID = UUID()
         loading = false
         pendingPlayID = nil
@@ -485,6 +560,7 @@ struct InboxView: View {
     }
 
     private func submit() {
+        opening = nil
         guard InboxImportLink.containsSupportedLink(text) else {
             importError = "没有找到磁力或 ed2k 链接。"
             return
@@ -498,6 +574,7 @@ struct InboxView: View {
 
     private func startPlayback(_ task: InboxTask) {
         guard !busy else { return }
+        opening = nil
         pendingPlayID = nil
         importError = nil
         quickPlay = task
@@ -506,11 +583,14 @@ struct InboxView: View {
     private func playNow(_ task: InboxTask, client: InboxClient) async {
         defer { if !Task.isCancelled { quickPlay = nil } }
         do {
-            if task.isInEmby {
-                try await inbox.playInEmby(task, client: client, session: session, dismissInbox: dismissInbox)
+            if task.isInLibrary {
+                try await inbox.playInEmby(task, client: client, session: session,
+                                           shouldContinue: { quickPlay?.id == task.id }, dismissInbox: dismissInbox)
             } else {
                 try await play(task, stream: nil, client: client)
             }
+        } catch is CancellationError {
+            return
         } catch {
             guard !Task.isCancelled, inbox.client === client else { return }
             result = readableError(error)
@@ -535,10 +615,12 @@ struct InboxView: View {
 
     private func importLink(_ value: String) async {
         guard let client = inbox.client else { return }
+        let previous = session?.playerID
         defer { if !Task.isCancelled { submission = nil } }
         do {
             var task = try await client.importLink(value)
             guard !Task.isCancelled, inbox.client === client else { return }
+            guard session?.playerID == previous else { await refresh(); return }
             let stream = task.stream
             task.stream = nil
             text = ""
@@ -546,7 +628,7 @@ struct InboxView: View {
             loading = false
             items.removeAll { $0.id == task.id }
             items.insert(task, at: 0)
-            if task.isInEmby {
+            if task.isInLibrary {
                 await autoplayEmby(task, client: client)
             } else if task.playable {
                 try await play(task, stream: stream, client: client)
@@ -562,26 +644,39 @@ struct InboxView: View {
     }
 
     private func play(_ task: InboxTask, stream: InboxStream?, client: InboxClient) async throws {
+        let previous = session?.playerID
         let resolved: InboxStream
         if let stream { resolved = stream }
         else { resolved = try await client.stream(id: task.id) }
-        guard !Task.isCancelled, inbox.client === client else { return }
-        playback = InboxPlaybackRequest(item: InboxItem(task: task, client: client), stream: resolved)
+        guard !Task.isCancelled, inbox.client === client, session?.playerID == previous else { return }
+        let request = InboxPlaybackRequest(item: InboxItem(task: task, client: client), stream: resolved)
+        if isSheet { localPlayback = request }
+        else { await inbox.play(request, session: session) }
     }
 
     private func pollAutoplay(id: String, client: InboxClient) async {
+        let previous = session?.playerID
+        let previousInbox = inbox.playerID
+        func stillPending() -> Bool {
+            guard pendingPlayID == id, inbox.client === client else { return false }
+            guard session?.playerID == previous, inbox.playerID == previousInbox else {
+                pendingPlayID = nil
+                return false
+            }
+            return !Task.isCancelled
+        }
         while pendingPlayID == id && !Task.isCancelled {
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            guard !Task.isCancelled, pendingPlayID == id, inbox.client === client else { return }
+            guard stillPending() else { return }
             do {
                 let task = try await client.task(id: id)
-                guard !Task.isCancelled, pendingPlayID == id, inbox.client === client else { return }
+                guard stillPending() else { return }
                 replace(task)
-                if task.isInEmby {
+                if task.isInLibrary {
                     await autoplayEmby(task, client: client, pendingID: id)
                 } else if task.playable {
                     let stream = try await client.stream(id: id)
-                    guard !Task.isCancelled, pendingPlayID == id, inbox.client === client else { return }
+                    guard stillPending() else { return }
                     try await play(task, stream: stream, client: client)
                 } else if task.importing {
                     continue
@@ -589,7 +684,7 @@ struct InboxView: View {
                     importError = task.errorMessage
                 }
             } catch {
-                guard !Task.isCancelled, pendingPlayID == id, inbox.client === client else { return }
+                guard stillPending() else { return }
                 importError = readableError(error)
             }
             guard !Task.isCancelled, pendingPlayID == id, inbox.client === client else { return }
@@ -600,6 +695,7 @@ struct InboxView: View {
     }
 
     private func resetHistory() {
+        opening = nil
         loadID = UUID()
         items = []
         total = 0
@@ -703,15 +799,21 @@ private struct InboxSelectionBar: View {
 
 @MainActor
 private struct InboxImage: View {
+    @Environment(BeachSession.self) private var session: BeachSession?
     let client: InboxClient
     let path: String?
     var edge: CGFloat = 420
     var placeholder: String?
+    var libraryTask: InboxTask? = nil
     @State private var image: UIImage?
     private static let cache = NSCache<NSString, UIImage>()
 
     var body: some View {
-        let key = "\(client.id)/\(edge)/\(path ?? "")"
+        let path = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let artworkKey = "\(client.id)/\(edge)/\(path)"
+        let lookupKey = libraryTask.map {
+            "\(session?.id.uuidString ?? "")/\($0.id)/\($0.embyItemId)/\($0.lookupCode)/\($0.updatedAt)"
+        } ?? ""
         Color.secondary.opacity(0.1)
             .overlay {
                 if let image { Image(uiImage: image).resizable().scaledToFill() }
@@ -727,18 +829,33 @@ private struct InboxImage: View {
             }
             .clipped()
             .accessibilityHidden(true)
-            .task(id: key) {
-                image = Self.cache.object(forKey: key as NSString)
-                guard image == nil, let path,
-                      let data = try? await client.artworkData(relativePath: path),
-                      !Task.isCancelled, let original = UIImage(data: data),
-                      let thumbnail = await original.byPreparingThumbnail(ofSize: CGSize(width: edge, height: edge)),
-                      !Task.isCancelled else { return }
-                Self.cache.totalCostLimit = 32 * 1024 * 1024
-                Self.cache.setObject(thumbnail, forKey: key as NSString,
-                                     cost: Int(thumbnail.size.width * thumbnail.size.height * 4))
-                image = thumbnail
+            .task(id: [artworkKey, lookupKey]) {
+                image = nil
+                if !path.isEmpty, await load(key: artworkKey, fetch: {
+                    try await client.artworkData(relativePath: path)
+                }) { return }
+                guard !Task.isCancelled, let libraryTask, let session, let emby = session.client.emby,
+                      let itemID = await session.inboxPosterItemID(for: libraryTask, client: client),
+                      !itemID.isEmpty, !session.erased, !Task.isCancelled else { return }
+                let embyKey = "emby/\(session.id.uuidString)/\(itemID)/\(edge)"
+                _ = await load(key: embyKey) { try await emby.inboxPoster(id: itemID) }
             }
+    }
+
+    private func load(key: String, fetch: () async throws -> Data) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if let cached = Self.cache.object(forKey: key as NSString) {
+            image = cached
+            return true
+        }
+        guard let data = try? await fetch(), !Task.isCancelled, let original = UIImage(data: data),
+              let thumbnail = await original.byPreparingThumbnail(ofSize: CGSize(width: edge, height: edge)),
+              !Task.isCancelled else { return false }
+        Self.cache.totalCostLimit = 32 * 1024 * 1024
+        Self.cache.setObject(thumbnail, forKey: key as NSString,
+                             cost: Int(thumbnail.size.width * thumbnail.size.height * 4))
+        image = thumbnail
+        return true
     }
 }
 
@@ -910,7 +1027,8 @@ private struct InboxPosterCard: View {
         RoundedRectangle(cornerRadius: 8).fill(.quaternary)
             .aspectRatio(2 / 3, contentMode: .fit)
             .overlay {
-                InboxImage(client: client, path: task.metadata.artwork?.poster, placeholder: subtitle)
+                InboxImage(client: client, path: task.metadata.artwork?.poster, placeholder: subtitle,
+                           libraryTask: task.isInLibrary ? task : nil)
             }
             .overlay(alignment: .bottomLeading) {
                 HStack(spacing: 2) {
@@ -1049,7 +1167,7 @@ struct InboxTaskActions: View {
     @State private var deleting = false
 
     private var promotionLabel: String { item.task.promotionFailed ? "重试转入 Emby" : "转入 Emby" }
-    private var canPromote: Bool { !item.task.isInEmby && (item.task.canPromote || item.task.promotionFailed) }
+    private var canPromote: Bool { InboxTaskAction.promote.allows(item.task) || item.task.promotionFailed }
 
     var body: some View {
         HStack(spacing: 14) {
@@ -1093,36 +1211,54 @@ struct InboxTaskActions: View {
 private struct InboxEmbyActions: View {
     @Environment(InboxCoordinator.self) private var inbox
     @Environment(BeachSession.self) private var session: BeachSession?
-    @State var item: InboxItem
+    let item: InboxItem
     let onPlay: () -> Void
+    let onFilm: (Film) -> Void
     let onDeleted: () -> Void
-    @State private var resolving = false
+    private enum Action { case detail, play }
+    @State private var resolving: Action?
     @State private var lookupError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            Button {
+                lookupError = nil
+                resolving = .detail
+            } label: {
+                if resolving == .detail { ProgressView() }
+                else { Label("打开 Emby 详情", systemImage: "film") }
+            }
+            .buttonStyle(.bordered)
             HStack(spacing: 14) {
                 Button {
                     lookupError = nil
-                    resolving = true
+                    resolving = .play
                 } label: {
-                    if resolving { ProgressView() }
+                    if resolving == .play { ProgressView() }
                     else { Label("在 Emby 播放", systemImage: "play.fill") }
                 }
                 .buttonStyle(.borderedProminent)
                 InboxTaskActions(item: item, onDeleted: onDeleted)
                     .buttonStyle(.bordered)
             }
-            .disabled(resolving || item.busy || item.deleted)
             if let failure = lookupError ?? item.failure {
                 Text(failure).font(.callout).foregroundStyle(.red)
             }
         }
+        .disabled(resolving != nil || item.busy || item.deleted)
         .task(id: resolving) {
-            guard resolving else { return }
-            defer { resolving = false }
+            guard let action = resolving else { return }
+            defer { resolving = nil }
             do {
-                try await inbox.playInEmby(item.task, client: item.client, session: session, dismissInbox: onPlay)
+                guard session?.client.emby != nil else { throw BeachError("请先连接 Emby 媒体库。") }
+                switch action {
+                case .play:
+                    try await inbox.playInEmby(item.task, client: item.client, session: session, dismissInbox: onPlay)
+                case .detail:
+                    let match = try await inbox.resolveEmbyFilm(for: item.task, client: item.client, session: session)
+                    guard let film = match.film else { throw BeachError("当前 Emby 库未找到对应影片，请在扫描完成后重试。") }
+                    onFilm(film)
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -1134,21 +1270,30 @@ private struct InboxEmbyActions: View {
 
 @MainActor
 struct InboxDetailView: View {
+    @Environment(InboxCoordinator.self) private var inbox
+    @Environment(BeachSession.self) private var session: BeachSession?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var item: InboxItem
-    @State private var playback: InboxPlaybackRequest?
+    @State private var localPlayback: InboxPlaybackRequest?
     @State private var resolving = false
+    let isSheet: Bool
     let onEmbyPlay: () -> Void
+    let onFilm: (Film) -> Void
 
-    init(task: InboxTask, client: InboxClient, onEmbyPlay: @escaping () -> Void) {
+    init(task: InboxTask, client: InboxClient, isSheet: Bool,
+         onEmbyPlay: @escaping () -> Void, onFilm: @escaping (Film) -> Void) {
         _item = State(initialValue: InboxItem(task: task, client: client))
+        self.isSheet = isSheet
         self.onEmbyPlay = onEmbyPlay
+        self.onFilm = onFilm
     }
 
     private var task: InboxTask { item.task }
     private var metadata: InboxMetadata { task.metadata }
-    private var polling: Bool { task.needsRefresh && phase == .active && playback == nil }
+    private var polling: Bool {
+        task.needsRefresh && phase == .active && localPlayback == nil && inbox.playing?.item !== item
+    }
 
     var body: some View {
         ScrollView {
@@ -1160,7 +1305,7 @@ struct InboxDetailView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     header
                     actions
-                    if !task.isInEmby, let failure = item.failure { Text(failure).foregroundStyle(.red).font(.callout) }
+                    if !task.isInLibrary, let failure = item.failure { Text(failure).foregroundStyle(.red).font(.callout) }
                     if !task.errorMessage.isEmpty { Text(task.errorMessage).foregroundStyle(.red).font(.callout) }
                     if task.scrapeStatus == "failed", !task.scrapeError.isEmpty {
                         Text(task.scrapeError).foregroundStyle(.secondary).font(.callout)
@@ -1175,7 +1320,25 @@ struct InboxDetailView: View {
         .task { await item.refresh() }
         .task(id: polling) { if polling { await item.poll() } }
         .refreshable { await item.refresh() }
-        .fullScreenCover(item: $playback, onDismiss: {
+        .onChange(of: item.deleted) { _, deleted in
+            if deleted && !isSheet { dismiss() }
+        }
+        .task(id: resolving) {
+            guard resolving else { return }
+            defer { resolving = false }
+            let previous = session?.playerID
+            do {
+                let stream = try await item.client.stream(id: task.id)
+                guard !Task.isCancelled, session?.playerID == previous, item.task.playable,
+                      !item.task.isInLibrary, !item.deleted, inbox.client === item.client else { return }
+                let request = InboxPlaybackRequest(item: item, stream: stream)
+                if isSheet { localPlayback = request }
+                else { await inbox.play(request, session: session) }
+            } catch {
+                if !Task.isCancelled { item.failure = readableError(error) }
+            }
+        }
+        .fullScreenCover(item: $localPlayback, onDismiss: {
             if item.deleted { dismiss() }
         }) { request in
             InboxPlayerView(item: item, stream: request.stream)
@@ -1184,7 +1347,8 @@ struct InboxDetailView: View {
 
     private var header: some View {
         HStack(alignment: .top, spacing: 14) {
-            InboxImage(client: item.client, path: metadata.artwork?.poster)
+            InboxImage(client: item.client, path: metadata.artwork?.poster,
+                       libraryTask: task.isInLibrary ? task : nil)
                 .frame(width: 104, height: 154).clipShape(RoundedRectangle(cornerRadius: 8))
             VStack(alignment: .leading, spacing: 8) {
                 Text(task.title).font(.title3.bold())
@@ -1210,22 +1374,14 @@ struct InboxDetailView: View {
 
     private var actions: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if task.isInEmby {
+            if task.isInLibrary {
                 InboxEmbyActions(item: item, onPlay: {
                     onEmbyPlay()
                     dismiss()
-                }, onDeleted: { dismiss() })
+                }, onFilm: onFilm, onDeleted: { if isSheet { dismiss() } })
             } else if task.playable {
                 Button {
                     resolving = true
-                    Task {
-                        defer { resolving = false }
-                        do {
-                            let stream = try await item.client.stream(id: task.id)
-                            guard item.task.playable, !item.deleted else { return }
-                            playback = InboxPlaybackRequest(item: item, stream: stream)
-                        } catch { item.failure = readableError(error) }
-                    }
                 } label: {
                     HStack {
                         if resolving { ProgressView() }
@@ -1235,11 +1391,11 @@ struct InboxDetailView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
             }
-            if !task.isInEmby {
-                InboxTaskActions(item: item, onDeleted: { dismiss() })
+            if !task.isInLibrary {
+                InboxTaskActions(item: item, onDeleted: { if isSheet { dismiss() } })
                     .buttonStyle(.bordered)
             }
-            if !task.isInEmby && task.canRescrape {
+            if InboxTaskAction.rescrape.allows(task) {
                 Button("重新刮削", systemImage: "arrow.clockwise") { Task { await item.perform(.rescrape) } }
             }
         }.disabled(resolving || item.busy)

@@ -5,6 +5,8 @@ struct SourceChooser: View {
     let film: Film
     let current: String?
     let position: Double?
+    var checkingSource = false
+    var discoverVersions = true
     let cancel: () -> Void
     let select: (Film) -> Void
     @State private var refreshing = false
@@ -15,7 +17,7 @@ struct SourceChooser: View {
 
     var body: some View {
         let offered = session.displayed(film)
-        let sources = offered.playbackSources
+        let sources = checkingSource ? [] : offered.playbackSources
         NavigationStack {
             List {
                 Section {
@@ -48,7 +50,7 @@ struct SourceChooser: View {
                     }
                 } footer: {
                     if let selectionError { Text(selectionError).foregroundStyle(.red) }
-                    if sources.count == 1 {
+                    if sources.count == 1 && discoverVersions {
                         if refreshing {
                             ProgressView("正在查询其他版本…")
                         } else {
@@ -76,7 +78,7 @@ struct SourceChooser: View {
         .presentationDragIndicator(.visible)
         .onDisappear { pending?.cancel() }
         .task(id: attempt) {
-            guard sources.count == 1 else { return }
+            guard sources.count == 1, discoverVersions else { return }
             refreshing = true
             defer { refreshing = false }
             do {

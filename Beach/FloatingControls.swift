@@ -6,7 +6,7 @@ struct FloatingControls: View {
     let duration: Double
     let swiping: Bool
     let marks: [ViewingMark]
-    let onMark: () -> Void
+    let onMark: (() -> Void)?
     let onToggle: () -> Void
     let onSeek: (Double) -> Void
     let onStow: () -> Void
@@ -28,8 +28,10 @@ struct FloatingControls: View {
                 HStack(spacing: 0) {
                     if compact { elapsed.minimumScaleFactor(0.8) }
                     Spacer(minLength: 0)
-                    ViewingMarkButton(compact: true, action: onMark)
-                        .disabled(duration <= 0)
+                    if let onMark {
+                        ViewingMarkButton(compact: true, action: onMark)
+                            .disabled(duration <= 0)
+                    }
                     control("xmark", "暂停并收起", onStow)
                 }
                 .padding(.leading, 44)

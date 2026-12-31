@@ -9,10 +9,10 @@ private actor NativeScrubReader {
     private var asset: AVURLAsset?
     private var closed = false
 
-    func read(url: URL, direct: Bool, seconds: Double, tolerance: CMTime) async -> (CGImage, Double)? {
+    func read(url: URL, direct: Bool, userAgent: String?, seconds: Double, tolerance: CMTime) async -> (CGImage, Double)? {
         guard !closed, !Task.isCancelled else { return nil }
         if generator == nil {
-            let options: [String: Any] = direct ? [AVURLAssetHTTPUserAgentKey: RedirectTarget.playbackUserAgent] : [:]
+            let options: [String: Any] = direct ? [AVURLAssetHTTPUserAgentKey: userAgent ?? RedirectTarget.playbackUserAgent] : [:]
             let source = AVURLAsset(url: url, options: options)
             asset = source
             let reader = AVAssetImageGenerator(asset: source)
@@ -47,9 +47,11 @@ final class ScrubFrames: ObservableObject {
 
     private var url: URL?
     private var native: NativeScrubReader?
+    private var nativeDrain: Task<Void, Never>?
     private var fallback: MPVScrubReader?
     private var gridFallback: VLCScrubReader?
     private var direct = false
+    private var userAgent: String?
     private var preferFallback = false
     private var duration: Double = 0
     private var pending: Task<Void, Never>?
@@ -84,9 +86,10 @@ final class ScrubFrames: ObservableObject {
             }
     }
 
-    func prepare(url: URL, direct: Bool) {
+    func prepare(url: URL, direct: Bool, userAgent: String? = nil) {
         reset()
         self.direct = direct
+        self.userAgent = userAgent
         preferFallback = ["mkv", "webm", "avi"].contains(url.pathExtension.lowercased())
         self.url = url
     }
@@ -147,9 +150,9 @@ final class ScrubFrames: ObservableObject {
         if let displayedTime, abs(displayedTime - time) <= (settled ? settledTolerance : 0.25) { return }
         if preferFallback {
             if thumbnail != nil {
-                if gridFallback == nil { gridFallback = VLCScrubReader(url: url, direct: direct) }
+                if gridFallback == nil { gridFallback = VLCScrubReader(url: url, direct: direct, userAgent: userAgent) }
             } else if fallback == nil {
-                fallback = MPVScrubReader(url: url, direct: direct)
+                fallback = MPVScrubReader(url: url, direct: direct, userAgent: userAgent)
             }
         } else if native == nil {
             native = NativeScrubReader()
@@ -161,7 +164,7 @@ final class ScrubFrames: ObservableObject {
         let tolerance = precise ? CMTime.zero : CMTime(seconds: radius, preferredTimescale: 600)
         serial &+= 1
         let ticket = serial
-        pending = Task { [weak self, native, fallback, gridFallback, duration, direct] in
+        pending = Task { [weak self, native, fallback, gridFallback, duration, direct, userAgent] in
             guard self?.serial == ticket, !Task.isCancelled else { return }
             let result: Frame?
             if useFallback {
@@ -173,7 +176,8 @@ final class ScrubFrames: ObservableObject {
                           let cg = picture.cgImage {
                     result = Frame(time: actual, image: picture, cost: cg.bytesPerRow * cg.height, keyframe: !precise)
                 } else { result = nil }
-            } else if let (cg, actual) = await native?.read(url: url, direct: direct, seconds: time, tolerance: tolerance) {
+            } else if let (cg, actual) = await native?.read(url: url, direct: direct, userAgent: userAgent,
+                                                            seconds: time, tolerance: tolerance) {
                 result = Frame(time: actual, image: UIImage(cgImage: cg),
                                cost: cg.bytesPerRow * cg.height)
             } else { result = nil }
@@ -248,7 +252,11 @@ final class ScrubFrames: ObservableObject {
     private func discardNative() {
         guard let native else { return }
         self.native = nil
-        Task.detached(priority: .userInitiated) { await native.stop() }
+        let previous = nativeDrain
+        nativeDrain = Task.detached(priority: .userInitiated) {
+            await native.stop()
+            await previous?.value
+        }
     }
 
     private func cancelRead() {
@@ -260,7 +268,12 @@ final class ScrubFrames: ObservableObject {
         if let pending {
             if !preferFallback { discardNative() }
             // AVFoundation may synchronously run a cancellation handler.
-            Task.detached(priority: .userInitiated) { pending.cancel() }
+            let previous = nativeDrain
+            nativeDrain = Task.detached(priority: .userInitiated) {
+                pending.cancel()
+                await previous?.value
+                await pending.value
+            }
         }
         pending = nil
         fallback?.stop()
@@ -283,11 +296,32 @@ final class ScrubFrames: ObservableObject {
         completion?(nil)
     }
 
-    func reset() {
+    func reset(completion: (@MainActor () -> Void)? = nil) {
+        let cancelledWarmup = warmup
+        let cancelledRefine = refine
         hide()
         frames.removeAll()
         discardNative()
         url = nil
+        userAgent = nil
+        guard let completion else { return }
+        // hide() detaches both fallbacks. Their drain chains also cover stops
+        // initiated earlier by cancellation, timeouts, or a failed read.
+        var remaining = 3
+        let finished: @MainActor () -> Void = {
+            remaining -= 1
+            if remaining == 0 { completion() }
+        }
+        MPVScrubReader.whenStopped(finished)
+        VLCScrubReader.whenStopped(finished)
+        // cancelRead keeps pending in the drain even after a timeout or hide.
+        let drain = nativeDrain
+        Task { @MainActor in
+            await drain?.value
+            await cancelledWarmup?.value
+            await cancelledRefine?.value
+            finished()
+        }
     }
 }
 
@@ -305,10 +339,18 @@ final class FrameBrowserReader: ObservableObject {
     private(set) var times = [Int: Double]()
     private var timeline: FrameTimeline?
     private var delay: Task<Void, Never>?
+    private var releasePlayer: (@MainActor () -> Void)?
 
-    func start(_ timeline: FrameTimeline, url: URL, direct: Bool) {
+    func start(_ timeline: FrameTimeline, url: URL, direct: Bool, userAgent: String? = nil,
+               session: BeachSession?) {
+        guard !Task.isCancelled, session?.erased != true, session?.waitingForPlayerTeardown != true else { return }
+        if let session, releasePlayer == nil {
+            let token = UUID()
+            session.registerActivePlayer(token, stopPreview: { [self] in stop() })
+            releasePlayer = { [weak session] in session?.unregisterActivePlayer(token) }
+        }
         self.timeline = timeline
-        reader.prepare(url: url, direct: direct)
+        reader.prepare(url: url, direct: direct, userAgent: userAgent)
         for index in queue.visible.sorted() { show(index) }
     }
 
@@ -317,7 +359,9 @@ final class FrameBrowserReader: ObservableObject {
         delay?.cancel()
         delay = nil
         active = nil
-        reader.reset()
+        let release = releasePlayer
+        releasePlayer = nil
+        reader.reset(completion: release)
     }
 
     func show(_ index: Int) {
@@ -327,12 +371,13 @@ final class FrameBrowserReader: ObservableObject {
 
     func hide(_ index: Int) { queue.hide(index) }
 
-    func retry(_ timeline: FrameTimeline, url: URL, direct: Bool) {
+    func retry(_ timeline: FrameTimeline, url: URL, direct: Bool, userAgent: String? = nil,
+               session: BeachSession?) {
         stop()
         misses = 0
         paused = false
         failed.removeAll()
-        start(timeline, url: url, direct: direct)
+        start(timeline, url: url, direct: direct, userAgent: userAgent, session: session)
     }
 
     private func schedule() {

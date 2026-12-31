@@ -26,6 +26,7 @@ struct PlayerView: View {
     var customUserAgent: String? = nil
     var inboxItem: InboxItem? = nil
     var pendingStart: Double? = nil
+    var allowFloating = true
     @Environment(BeachSession.self) private var session: BeachSession?
 
     @StateObject private var playback = Playback()
@@ -107,8 +108,8 @@ struct PlayerView: View {
     @State private var floatingScrubbing = false
 
     private var librarySession: BeachSession? { inboxItem == nil ? session : nil }
-    private var floating: Bool { inboxItem == nil && session?.playerMode == .floating }
-    private var stowed: Bool { inboxItem == nil && session?.playerMode == .stowed }
+    private var floating: Bool { allowFloating && session?.playerMode == .floating }
+    private var stowed: Bool { allowFloating && session?.playerMode == .stowed }
     private var fullScreen: Bool { !floating && !stowed }
     private var cornerRadius: CGFloat { fullScreen ? 0 : (stowed ? 6 : 10) }
 
@@ -306,7 +307,7 @@ struct PlayerView: View {
                 if controls || terminal { floatingControls }
                 windowGrip(in: layout)
             }
-            if let inboxItem {
+            if fullScreen, let inboxItem {
                 let showBar = !subtitleMenu && (controls || terminal || !playback.ready)
                 InboxPlayerErrors(item: inboxItem)
                     .padding(.top, showBar ? topBarHeight : 36)
@@ -398,7 +399,7 @@ struct PlayerView: View {
     private var floatingControls: some View {
         FloatingControls(playing: playback.playing, position: scrub ?? playback.position,
                          duration: playback.seekable ? playback.duration : 0,
-                         swiping: scrub != nil, marks: viewingMarks, onMark: recordMark,
+                         swiping: scrub != nil, marks: viewingMarks, onMark: librarySession == nil ? nil : recordMark,
                          onToggle: {
                              if terminal { onRetry() } else { playback.toggle() }
                          }, onSeek: { playback.seek($0, precise: true); reveal() },
@@ -420,7 +421,7 @@ struct PlayerView: View {
 
     private func stow() {
         guard inboxItem?.busy != true else { return }
-        guard librarySession != nil, playback.ready && !terminal else { closePlayer(); return }
+        guard allowFloating, session != nil, playback.ready && !terminal else { closePlayer(); return }
         cancelGestures()
         playback.pause()
         session?.playerMode = .stowed
@@ -596,8 +597,7 @@ struct PlayerView: View {
         playback.start(mediaURL, direct: isDirect, at: startAt, pendingStart: pendingStart, cacheMS: cacheMS,
                        bitrate: film.selectedSource?.bitrate, disk: candidate != nil, userAgent: customUserAgent,
                        inbox: inboxItem != nil, progress: onProgress)
-        // Preview readers use the library User-Agent, which can invalidate a signed Inbox URL.
-        if inboxItem == nil { frames.prepare(url: mediaURL, direct: isDirect) }
+        frames.prepare(url: mediaURL, direct: isDirect, userAgent: customUserAgent)
         if inboxItem != nil, phase == .background { playback.background(continueAudio: backgroundAudio) }
         configureRemote()
         while !terminal && playback.firstFrameMS == nil {
@@ -623,7 +623,7 @@ struct PlayerView: View {
     private var playbackLifecycle: some View {
         subtitledPlayer
         .onAppear {
-            if inboxItem == nil { session?.registerActivePlayer(playerToken) }
+            session?.registerActivePlayer(playerToken)
             previousIdle = UIApplication.shared.isIdleTimerDisabled
             UIApplication.shared.isIdleTimerDisabled = true
         }
@@ -647,20 +647,23 @@ struct PlayerView: View {
             }
         }
         .onDisappear {
-            if inboxItem == nil || session?.playing == nil {
-                UIApplication.shared.isIdleTimerDisabled = previousIdle
-            }
+            UIApplication.shared.isIdleTimerDisabled = previousIdle
             if independentBrightness { levels.restoreBrightness() }
             remote.end()
             abortTransfer()
-            frames.reset()
+            let token = playerToken
+            let owner = session
+            var remaining = 2
+            let finished: @MainActor () -> Void = {
+                remaining -= 1
+                if remaining == 0 { owner?.unregisterActivePlayer(token) }
+            }
+            frames.reset(completion: finished)
             stream?.stop()
             stream = nil
-            let token = playerToken
-            let library = librarySession
-            playback.stop { library?.unregisterActivePlayer(token) }
+            playback.stop(completion: finished)
             onStop(playback.position)
-            if inboxItem != nil, session?.playing == nil {
+            if inboxItem != nil {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
         }
@@ -703,7 +706,7 @@ struct PlayerView: View {
             if !enabled && panel == .frames { panel = nil }
         }
         .onChange(of: scrub) { _, target in
-            if let target, inboxItem == nil, fullScreen, previewEnabled, phase == .active, !terminal {
+            if let target, fullScreen, previewEnabled, phase == .active, !terminal {
                 frames.request(seconds: target, duration: playback.duration, waitForRest: scrubFrom != nil)
             } else {
                 frames.hide()
@@ -728,7 +731,8 @@ struct PlayerView: View {
                 playback.foreground(resume: resumeForeground && !stowed)
             }
         }
-        .onChange(of: librarySession?.playerMode) { old, mode in
+        .onChange(of: session?.playerMode) { old, mode in
+            guard allowFloating else { return }
             controlTimer.menu = nil
             cancelGestures()
             floatingScrubbing = false
@@ -1081,11 +1085,8 @@ struct PlayerView: View {
                 inboxActions(inboxItem)
             }
             HStack(spacing: wide ? 6 : 0) {
-                if let inboxItem {
-                    tool("xmark", "退出播放", action: closePlayer).disabled(inboxItem.busy)
-                } else {
-                    tool("xmark", playback.ready ? "暂停并收起" : "退出播放", action: stow)
-                }
+                tool("xmark", allowFloating && playback.ready ? "暂停并收起" : "退出播放", action: stow)
+                    .disabled(inboxItem?.busy == true)
                 if librarySession != nil && film.selectedSource != nil {
                     Button { panel = .sources } label: {
                         Text("片源").font(.subheadline.weight(.semibold)).lineLimit(1)
@@ -1227,7 +1228,7 @@ struct PlayerView: View {
                     .disabled(film.selectedSource == nil || transfer != nil)
             }
             if !wide {
-                if librarySession != nil && fullTimeline {
+                if fullTimeline {
                     menuAction("全片画面", "rectangle.grid.2x2") { panel = .frames }
                         .disabled(!canBrowseFrames)
                 }
@@ -1368,7 +1369,7 @@ struct PlayerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             transport(wide: wide).fixedSize()
             HStack(spacing: wide ? 6 : 0) {
-                if librarySession != nil && wide && fullTimeline {
+                if wide && fullTimeline {
                     tool("rectangle.grid.2x2", "全片画面") { panel = .frames }
                         .disabled(!canBrowseFrames)
                 }
@@ -1379,9 +1380,12 @@ struct PlayerView: View {
                             Button("爱心记录（\(viewingMarks.count)）", systemImage: "heart.text.square") { showingMarks = true }
                         }
                 }
-                if let library = librarySession {
-                    tool("pip.enter", "小窗播放") { library.playerMode = .floating }
-                        .disabled(!playback.ready)
+                if allowFloating, let session {
+                    tool("pip.enter", "小窗播放") {
+                        guard inboxItem?.busy != true else { return }
+                        session.playerMode = .floating
+                    }
+                    .disabled(!playback.ready || terminal || inboxItem?.busy == true)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -1410,7 +1414,7 @@ struct PlayerView: View {
                            bufferedEnd: playback.bufferedEnd, cached: stream == nil ? nil : snapshot.ranges,
                            marks: viewingMarks,
                            seekable: playback.seekable, preview: $scrub,
-                           frames: frames, showPreview: inboxItem == nil && previewEnabled, previewOrigin: scrubFrom,
+                           frames: frames, showPreview: previewEnabled, previewOrigin: scrubFrom,
                            onEnd: finishScrub, onStep: { skip($0) })
                 .padding(.horizontal, 8)
                 .zIndex(1)
@@ -1508,15 +1512,16 @@ struct PlayerView: View {
     }
 
     @ViewBuilder private func options(_ detail: PlayerPanel) -> some View {
-        if librarySession != nil, (detail == .frames || detail == .moments), let source = film.selectedSource {
+        if detail == .frames || (detail == .moments && librarySession != nil), let source = film.selectedSource {
             NavigationStack {
                 Group {
                     if detail == .frames, let timeline = FrameTimeline(duration: playback.duration, interval: frameInterval) {
                         FrameBrowser(film: film, source: source, url: stream?.url ?? url, direct: isDirect,
-                                     timeline: timeline, playback: playback, jump: jumpToMoment)
+                                     timeline: timeline, userAgent: customUserAgent, allowSaving: librarySession != nil,
+                                     playback: playback, jump: jumpToMoment)
                             .id(source.id)
                             .id(frameInterval)
-                    } else {
+                    } else if detail == .moments, librarySession != nil {
                         MomentsGallery(filmID: film.id, sourceID: source.id, seek: jumpToMoment)
                     }
                 }
@@ -1681,7 +1686,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private let seekQueue = DispatchQueue(label: "app.beach.playback.seek", qos: .userInitiated)
     private var queuedSeek: DispatchWorkItem?
     private var pendingTeardowns = 0
-    private var teardownWaiters: [() -> Void] = []
+    private var teardownWaiters: [@MainActor () -> Void] = []
     private var lastBytes: (input: Int32, demux: Int32) = (0, 0)
     @Published private(set) var position: Double = 0
     private var audioRecovery = AudioTrackRecovery()
@@ -1879,7 +1884,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
     }
 
-    func stop(completion: (() -> Void)? = nil) {
+    func stop(completion: (@MainActor () -> Void)? = nil) {
         defer {
             if let completion {
                 teardownWaiters.append(completion)
