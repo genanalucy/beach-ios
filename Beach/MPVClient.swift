@@ -13,6 +13,7 @@ public final class MPVClient: @unchecked Sendable {
     public struct State: Sendable {
         public init() {}
         public var ready = false, failed = false, ended = false, seekable = false
+        public var settledSeekID: UInt64 = 0
         public var position = 0.0, duration = 0.0, buffered = 0.0, fps = 0.0
         public var width = 0, height = 0, dropped = 0, bytes: Int64 = 0
         public var frames: Int32 = 0
@@ -35,7 +36,8 @@ public final class MPVClient: @unchecked Sendable {
     private var refreshTracks = true
     private var lastStats = Date.distantPast
     private var lastTraffic = ProcessInfo.processInfo.systemUptime
-    private var pendingSeek: (seconds: Double, keyframes: Bool)?
+    private var pendingSeek: (seconds: Double, keyframes: Bool, id: UInt64)?
+    private var acceptedSeekID: UInt64?
     private var videoEnabled = true
     private var audioGap = AudioProgressGap()
 
@@ -101,14 +103,20 @@ public final class MPVClient: @unchecked Sendable {
         }
     }
 
-    public func seek(_ seconds: Double, keyframes: Bool = false) {
+    public func seek(_ seconds: Double, keyframes: Bool = false, id: UInt64 = 0) {
         guard seconds.isFinite else { return }
-        queue.async { [self] in pendingSeek = (max(0, seconds), keyframes) }
+        queue.async { [self] in pendingSeek = (max(0, seconds), keyframes, id) }
     }
 
     /// Only withdraw a seek that the poller has not sent to libmpv yet.
     public func cancelPendingSeek() {
         queue.async { [self] in pendingSeek = nil }
+    }
+
+    @MainActor public func stop(completion: (@MainActor () -> Void)? = nil) {
+        shutdown {
+            DispatchQueue.main.async { completion?() }
+        }
     }
 
     public func shutdown(completion: @escaping @Sendable () -> Void = {}) {
@@ -121,12 +129,12 @@ public final class MPVClient: @unchecked Sendable {
         }
     }
 
-    private func command(_ args: [String]) -> Bool {
+    private func command(_ args: [String], id: UInt64 = 0) -> Bool {
         guard let handle else { return false }
         let words = args.map { strdup($0) }
         defer { words.forEach { free($0) } }
         var argv = words.map { UnsafePointer<CChar>($0) } + [nil]
-        return mpv_command_async(handle, 0, &argv) >= 0
+        return mpv_command_async(handle, id, &argv) >= 0
     }
 
     private func string(_ key: String) -> String? {
@@ -157,6 +165,7 @@ public final class MPVClient: @unchecked Sendable {
                 if reason == MPV_END_FILE_REASON_EOF { state.ended = true }
             case MPV_EVENT_COMMAND_REPLY:
                 if event.error < 0 && !state.ready { state.failed = true }
+                if event.reply_userdata != 0 && event.error >= 0 { acceptedSeekID = event.reply_userdata }
             case MPV_EVENT_SHUTDOWN:
                 state.failed = true
             default: break
@@ -166,12 +175,20 @@ public final class MPVClient: @unchecked Sendable {
         if let seek = pendingSeek {
             audioGap.reset()
             pendingSeek = nil
-            _ = command(["seek", String(seek.seconds), seek.keyframes ? "absolute+keyframes" : "absolute+exact"])
+            _ = command(["seek", String(seek.seconds), seek.keyframes ? "absolute+keyframes" : "absolute+exact"],
+                        id: seek.id)
             return
         }
         state.ended = string("eof-reached") == "yes"
         let prior = state.position
-        state.position = number("time-pos")
+        // An async command reply can precede the first usable post-seek clock.
+        let settled = acceptedSeekID != nil && string("seeking") == "no"
+        let clock = string("time-pos").flatMap(Double.init)
+        state.position = clock.flatMap { $0.isFinite ? max(0, $0) : nil } ?? 0
+        if settled, let acceptedSeekID, clock?.isFinite == true {
+            state.settledSeekID = acceptedSeekID
+            self.acceptedSeekID = nil
+        }
         state.duration = number("duration")
         state.seekable = state.duration > 0 && string("seekable") == "yes"
         state.buffered = min(state.duration, state.position + number("demuxer-cache-duration"))

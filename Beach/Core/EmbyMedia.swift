@@ -80,6 +80,22 @@ extension EmbyStore {
         return try result.get()
     }
 
+    // A newly imported item may be playable before the next library scan.
+    func resolveInboxItem(_ item: String) async throws {
+        guard !item.contains("/") else { throw BeachError("Emby 项目标识无效。") }
+        let epoch = generation
+        let movie: EmbyMovie
+        do {
+            movie = try await mediaRequest { try await $0.movie(id: item).movie }
+        } catch let error as BeachError where error.status == 404 {
+            // Only a missing item permits choosing a different film by code.
+            guard epoch == generation else { throw CancellationError() }
+            return
+        }
+        guard epoch == generation else { throw CancellationError() }
+        if itemGroups[item] == nil { registerInboxMovie(movie) }
+    }
+
     func previewURL(for source: BeachSource, direct: Bool) async throws -> URL {
         if direct { return try await resolve(source, relay: false, forPlayback: false) }
         try checkMediaAccess(for: source)

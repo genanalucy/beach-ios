@@ -62,6 +62,8 @@ final class InboxCoordinator {
     var showingInbox = false
     var pendingImportText: String?
     private(set) var importID = UUID()
+    private var playbackRequest: UUID?
+    private var autoJumpedEmbyIDs: Set<String> = []
 
     init() { reloadIfNeeded() }
 
@@ -84,15 +86,40 @@ final class InboxCoordinator {
 
     func save(_ config: InboxConfig?) throws {
         try InboxStore.save(config)
+        loadError = nil
+        if let config, client?.uses(config) == true { return }
+        autoJumpedEmbyIDs.removeAll()
+        playbackRequest = nil
         address = config?.address ?? ""
         client = config.map { InboxClient(config: $0) }
-        loadError = nil
     }
 
     func open(_ url: URL) {
         guard let text = InboxImportLink.parseIncomingURL(url) else { return }
+        playbackRequest = nil
         pendingImportText = text
         importID = UUID()
         showingInbox = true
+    }
+
+    func playInEmby(_ task: InboxTask, client: InboxClient, session: BeachSession?, automatic: Bool = false,
+                    dismissInbox: () -> Void) async throws {
+        guard self.client === client, !Task.isCancelled else { throw CancellationError() }
+        if automatic && !autoJumpedEmbyIDs.insert(task.id).inserted { return }
+        let request = UUID()
+        playbackRequest = request
+        defer { if playbackRequest == request { playbackRequest = nil } }
+        let match = try await session?.inboxFilm(for: task)
+        guard playbackRequest == request, self.client === client, !Task.isCancelled else { throw CancellationError() }
+        guard let session, !session.erased, let match else {
+            let code = task.embyCode.isEmpty ? task.title : task.embyCode
+            throw BeachError("该片已在 Emby（\(code)），当前 Emby 库未找到对应影片")
+        }
+        await session.stopActivePlayback()
+        guard playbackRequest == request, self.client === client, !session.erased, !Task.isCancelled else {
+            throw CancellationError()
+        }
+        dismissInbox()
+        session.playing = match
     }
 }

@@ -82,11 +82,13 @@ struct InboxSettingsView: View {
 @MainActor
 struct InboxView: View {
     @Environment(InboxCoordinator.self) private var inbox
+    @Environment(BeachSession.self) private var session: BeachSession?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var text = ""
     @State private var submission: String?
     @State private var pendingPlayID: String?
+    @State private var closeAfterDetail = false
     @State private var items: [InboxTask] = []
     @State private var total = 0
     @State private var loaded = false
@@ -132,7 +134,10 @@ struct InboxView: View {
             }
         }
         .scrollDismissesKeyboard(.interactively)
-        .onAppear { inbox.reloadIfNeeded() }
+        .onAppear {
+            if closeAfterDetail { dismissInbox() }
+            else { inbox.reloadIfNeeded() }
+        }
         .onChange(of: phase) { _, value in
             if value == .active { inbox.reloadIfNeeded() }
         }
@@ -227,8 +232,19 @@ struct InboxView: View {
             } else { ProgressView().frame(maxWidth: .infinity) }
         }
         ForEach(items) { task in
-            NavigationLink { InboxDetailView(task: task, client: client) } label: {
+            NavigationLink {
+                InboxDetailView(task: task, client: client, onEmbyPlay: { closeAfterDetail = true })
+            } label: {
                 InboxRow(task: task, client: client)
+            }
+            if task.isInEmby {
+                InboxEmbyActions(item: InboxItem(task: task, client: client), onPlay: dismissInbox) {
+                    loadID = UUID()
+                    items.removeAll { $0.id == task.id }
+                    total = max(0, total - 1)
+                }
+                .id(task.updatedAt)
+                .disabled(submission != nil || pendingPlayID == task.id)
             }
         }
         if items.count < total {
@@ -243,6 +259,21 @@ struct InboxView: View {
         submission = text
     }
 
+    private func dismissInbox() {
+        if isSheet { inbox.showingInbox = false }
+        else { dismiss() }
+    }
+
+    private func autoplayEmby(_ task: InboxTask, client: InboxClient) async {
+        do {
+            try await inbox.playInEmby(task, client: client, session: session, automatic: true, dismissInbox: dismissInbox)
+        } catch is CancellationError {
+            return
+        } catch {
+            importError = readableError(error)
+        }
+    }
+
     private func importLink(_ value: String) async {
         guard let client = inbox.client else { return }
         defer { if !Task.isCancelled { submission = nil } }
@@ -255,7 +286,9 @@ struct InboxView: View {
             loadID = UUID()
             items.removeAll { $0.id == task.id }
             items.insert(task, at: 0)
-            if task.playable {
+            if task.isInEmby {
+                await autoplayEmby(task, client: client)
+            } else if task.playable {
                 try await play(task, stream: stream, client: client)
             } else if task.importing {
                 pendingPlayID = task.id
@@ -283,7 +316,9 @@ struct InboxView: View {
                 let task = try await client.task(id: id)
                 guard !Task.isCancelled, pendingPlayID == id, inbox.client === client else { return }
                 if let index = items.firstIndex(where: { $0.id == id }) { items[index] = task }
-                if task.playable {
+                if task.isInEmby {
+                    await autoplayEmby(task, client: client)
+                } else if task.playable {
                     let stream = try await client.stream(id: id)
                     guard !Task.isCancelled, pendingPlayID == id, inbox.client === client else { return }
                     try await play(task, stream: stream, client: client)
@@ -370,7 +405,7 @@ private struct InboxRow: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(task.title).font(.headline).lineLimit(2)
                 HStack {
-                    InboxCode(code: task.metadata.code)
+                    InboxCode(code: task.metadata.code ?? task.embyCode)
                     if task.videoSize > 0 {
                         Text(ByteCountFormatter.string(fromByteCount: task.videoSize, countStyle: .file))
                             .font(.caption).foregroundStyle(.secondary)
@@ -397,25 +432,8 @@ private struct InboxCode: View {
 struct InboxStatus: View {
     let task: InboxTask
 
-    private var label: String {
-        switch task.status {
-        case "queued": return "排队中"
-        case "offlining": return "离线中 \(Int(task.offlineProgress))%"
-        case "generating_strm": return "生成 STRM"
-        case "promoting": return task.promotionFailed ? "转入失败" : "转入中"
-        case "promoted": return "已转入 Emby"
-        case "failed": return "失败"
-        default:
-            switch task.scrapeStatus {
-            case "scraping": return "可播放·刮削中"
-            case "failed": return "可播放·刮削失败"
-            case "done": return "已刮削"
-            default: return task.playable ? "可播放" : "处理中"
-            }
-        }
-    }
-
     private var color: Color {
+        if task.isInEmby { return .beachAccent }
         if task.status == "failed" || task.promotionFailed { return .red }
         if task.importing || task.status == "promoting" { return .orange }
         return .beachAccent
@@ -423,9 +441,9 @@ struct InboxStatus: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(label).font(.caption.weight(.medium)).foregroundStyle(color)
+            Text(task.statusLabel).font(.caption.weight(.medium)).foregroundStyle(color)
                 .padding(.vertical, 3).padding(.horizontal, 8).background(color.opacity(0.12), in: Capsule())
-            if task.status == "offlining" {
+            if !task.isInEmby && task.status == "offlining" {
                 ProgressView(value: task.offlineProgress, total: 100).tint(color)
             }
         }
@@ -503,13 +521,14 @@ struct InboxTaskActions: View {
     @State private var deleting = false
 
     private var promotionLabel: String { item.task.promotionFailed ? "重试转入 Emby" : "转入 Emby" }
+    private var canPromote: Bool { !item.task.isInEmby && (item.task.canPromote || item.task.promotionFailed) }
 
     var body: some View {
         HStack(spacing: 14) {
             if item.busy { ProgressView().controlSize(.small) }
-            if item.task.canPromote || item.task.promotionFailed {
+            if canPromote {
                 Button(promotionLabel) { promoting = true }
-            } else if ["promoting", "promoted"].contains(item.task.status) {
+            } else if !item.task.isInEmby && ["promoting", "promoted"].contains(item.task.status) {
                 InboxStatus(task: item.task)
             }
             if item.task.canDelete {
@@ -520,7 +539,7 @@ struct InboxTaskActions: View {
         .disabled(item.busy || item.deleted)
         .alert("\(promotionLabel)？", isPresented: $promoting) {
             Button(promotionLabel) {
-                guard item.task.canPromote || item.task.promotionFailed else { return }
+                guard canPromote else { return }
                 Task { await item.perform(.promote) }
             }
             Button("取消", role: .cancel) {}
@@ -535,7 +554,53 @@ struct InboxTaskActions: View {
                 }
             }
             Button("取消", role: .cancel) {}
-        } message: { Text("将删除临时 STRM、刮削缓存及 115 临时目录中的文件，是否确认？") }
+        } message: {
+            Text(item.task.isInEmby ? "将清除这条临时历史，Emby 中的影片会保留。"
+                 : "将删除临时 STRM、刮削缓存及 115 临时目录中的文件，是否确认？")
+        }
+    }
+}
+
+@MainActor
+private struct InboxEmbyActions: View {
+    @Environment(InboxCoordinator.self) private var inbox
+    @Environment(BeachSession.self) private var session: BeachSession?
+    @State var item: InboxItem
+    let onPlay: () -> Void
+    let onDeleted: () -> Void
+    @State private var resolving = false
+    @State private var lookupError: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 14) {
+                Button {
+                    lookupError = nil
+                    resolving = true
+                } label: {
+                    if resolving { ProgressView() }
+                    else { Label("在 Emby 播放", systemImage: "play.fill") }
+                }
+                .buttonStyle(.borderedProminent)
+                InboxTaskActions(item: item, onDeleted: onDeleted)
+                    .buttonStyle(.bordered)
+            }
+            .disabled(resolving || item.busy || item.deleted)
+            if let failure = lookupError ?? item.failure {
+                Text(failure).font(.callout).foregroundStyle(.red)
+            }
+        }
+        .task(id: resolving) {
+            guard resolving else { return }
+            defer { resolving = false }
+            do {
+                try await inbox.playInEmby(item.task, client: item.client, session: session, dismissInbox: onPlay)
+            } catch is CancellationError {
+                return
+            } catch {
+                lookupError = readableError(error)
+            }
+        }
     }
 }
 
@@ -546,9 +611,11 @@ struct InboxDetailView: View {
     @State private var item: InboxItem
     @State private var playback: InboxPlaybackRequest?
     @State private var resolving = false
+    let onEmbyPlay: () -> Void
 
-    init(task: InboxTask, client: InboxClient) {
+    init(task: InboxTask, client: InboxClient, onEmbyPlay: @escaping () -> Void) {
         _item = State(initialValue: InboxItem(task: task, client: client))
+        self.onEmbyPlay = onEmbyPlay
     }
 
     private var task: InboxTask { item.task }
@@ -565,7 +632,7 @@ struct InboxDetailView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     header
                     actions
-                    if let failure = item.failure { Text(failure).foregroundStyle(.red).font(.callout) }
+                    if !task.isInEmby, let failure = item.failure { Text(failure).foregroundStyle(.red).font(.callout) }
                     if !task.errorMessage.isEmpty { Text(task.errorMessage).foregroundStyle(.red).font(.callout) }
                     if task.scrapeStatus == "failed", !task.scrapeError.isEmpty {
                         Text(task.scrapeError).foregroundStyle(.secondary).font(.callout)
@@ -596,9 +663,9 @@ struct InboxDetailView: View {
                 if let original = metadata.originalTitle, !original.isEmpty, original != task.title {
                     Text(original).font(.subheadline).foregroundStyle(.secondary)
                 }
-                InboxCode(code: metadata.code)
+                InboxCode(code: metadata.code ?? task.embyCode)
                 if !facts.isEmpty { Text(facts).font(.subheadline).foregroundStyle(.secondary) }
-                if task.status != "promoting", task.status != "promoted" { InboxStatus(task: task) }
+                if task.isInEmby || !["promoting", "promoted"].contains(task.status) { InboxStatus(task: task) }
             }
         }
     }
@@ -615,7 +682,12 @@ struct InboxDetailView: View {
 
     private var actions: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if task.playable {
+            if task.isInEmby {
+                InboxEmbyActions(item: item, onPlay: {
+                    onEmbyPlay()
+                    dismiss()
+                }, onDeleted: { dismiss() })
+            } else if task.playable {
                 Button {
                     resolving = true
                     Task {
@@ -635,9 +707,11 @@ struct InboxDetailView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
             }
-            InboxTaskActions(item: item, onDeleted: { dismiss() })
-                .buttonStyle(.bordered)
-            if task.playable && task.scrapeStatus == "failed" {
+            if !task.isInEmby {
+                InboxTaskActions(item: item, onDeleted: { dismiss() })
+                    .buttonStyle(.bordered)
+            }
+            if !task.isInEmby && task.playable && task.scrapeStatus == "failed" {
                 Button("重新刮削", systemImage: "arrow.clockwise") { Task { await item.perform(.rescrape) } }
             }
         }.disabled(resolving || item.busy)

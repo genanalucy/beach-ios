@@ -80,6 +80,18 @@ final class BeachSession {
             }
         }
     }
+
+    func inboxFilm(for task: InboxTask) async throws -> Film? {
+        guard task.isInEmby, !erased, !Task.isCancelled, let emby = client.emby else { return nil }
+        let films = home.map { $0.continuing + $0.recent + $0.recommended } ?? []
+        let cached = InboxTask.matchEmbyFilm(in: films, itemId: task.embyItemId,
+                                             code: task.embyItemId.isEmpty ? task.embyCode : "")
+        if let cached { return cached }
+        let indexed = try await emby.inboxFilm(itemId: task.embyItemId, code: task.embyCode)
+        guard !erased, !Task.isCancelled else { return nil }
+        return indexed ?? InboxTask.matchEmbyFilm(in: films, itemId: "", code: task.embyCode)
+    }
+
     var editingServer = false
     var home: BeachHome?
     var homeError: String?

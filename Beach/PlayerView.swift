@@ -23,7 +23,10 @@ struct PlayerView: View {
     @ObservedObject var orientation: PlayerOrientation
     let onSelect: (Film, EmbyStream?, EmbyPlaybackMode, Bool) -> Void
     let onStop: (Double) -> Void
-    @Environment(BeachSession.self) private var session
+    var customUserAgent: String? = nil
+    var inboxItem: InboxItem? = nil
+    var pendingStart: Double? = nil
+    @Environment(BeachSession.self) private var session: BeachSession?
 
     @StateObject private var playback = Playback()
     @StateObject private var frames = ScrubFrames()
@@ -75,6 +78,9 @@ struct PlayerView: View {
     @State private var translation = CGSize.zero
     @State private var videoViewport = CGSize.zero
     @State private var settingsOpen = false
+    @State private var stoppedForDeletion = false
+    @State private var retryingInbox = false
+    @State private var topBarHeight: CGFloat = 0
     @State private var viewingMarks: [ViewingMark] = []
     @State private var showingMarks = false
     @State private var previousIdle = false
@@ -100,9 +106,10 @@ struct PlayerView: View {
     @GestureState private var tabDrag: CGSize? = nil
     @State private var floatingScrubbing = false
 
-    private var floating: Bool { session.playerMode == .floating }
-    private var stowed: Bool { session.playerMode == .stowed }
-    private var fullScreen: Bool { session.playerMode == .fullScreen }
+    private var librarySession: BeachSession? { inboxItem == nil ? session : nil }
+    private var floating: Bool { inboxItem == nil && session?.playerMode == .floating }
+    private var stowed: Bool { inboxItem == nil && session?.playerMode == .stowed }
+    private var fullScreen: Bool { !floating && !stowed }
     private var cornerRadius: CGFloat { fullScreen ? 0 : (stowed ? 6 : 10) }
 
     private struct Level {
@@ -128,7 +135,7 @@ struct PlayerView: View {
         visible && !locked && !boosting && adjusting == nil && pinchStart == nil && moveStart == nil
     }
     private var ease: Animation? { reduceMotion ? nil : .smooth(duration: 0.21) }
-    private var terminal: Bool { playback.ended || playback.failed }
+    private var terminal: Bool { playback.ended || playback.failed || stoppedForDeletion }
     private var embyRelay: Bool { !isDirect && film.selectedSource != nil }
 
     private var surfaces: [PlaybackEngine] {
@@ -168,6 +175,7 @@ struct PlayerView: View {
                                    onReset: { if !locked && gestures.reset { setFill(false, wide: wide) } },
                                    floating: floating)
                         .frame(width: size.width, height: size.height)
+                        .allowsHitTesting(!stoppedForDeletion)
                         .accessibilityHidden(true)
                     videoStatus(wide: wide)
                     if let feedback, scrub == nil && !terminal && !stowed {
@@ -241,17 +249,23 @@ struct PlayerView: View {
                               duration: playback.duration, landscape: landscape, rateText: playback.traffic.rateText)
                         .padding(.horizontal, 14).padding(.top, 8)
                 }
-                if controls || terminal || !playback.ready {
-                    VStack(spacing: 0) {
+                let showControls = controls || terminal || !playback.ready
+                VStack(spacing: 0) {
+                    if showControls {
                         topBar(wide: wide, width: safe.size.width, landscape: landscape)
-                        Spacer(minLength: 0)
-                        if !terminal {
-                            bottomBar(wide: wide, width: safe.size.width)
-                        }
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { topBarHeight = $0 }
+                            .transition(.opacity)
                     }
-                    .accessibilityHidden(controlTimer.menu != nil)
-                    .transition(.opacity)
-                    if controlTimer.menu == .filmActions {
+                    Spacer(minLength: 0)
+                    if showControls && !terminal {
+                        bottomBar(wide: wide, width: safe.size.width)
+                            .transition(.opacity)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .accessibilityHidden(controlTimer.menu != nil)
+                if showControls {
+                    if controlTimer.menu == .filmActions, librarySession != nil {
                         PlayerPopup(menu: .filmActions, width: 200, dismiss: dismissMenu) {
                             FilmActions(film: film, layout: .menu)
                         }
@@ -291,6 +305,13 @@ struct PlayerView: View {
             } else if floating {
                 if controls || terminal { floatingControls }
                 windowGrip(in: layout)
+            }
+            if let inboxItem {
+                let showBar = !subtitleMenu && (controls || terminal || !playback.ready)
+                InboxPlayerErrors(item: inboxItem)
+                    .padding(.top, showBar ? topBarHeight : 36)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .allowsHitTesting(false)
             }
             if let transfer {
                 Color.black.opacity(0.48).ignoresSafeArea()
@@ -344,7 +365,7 @@ struct PlayerView: View {
                 }
                 .position(x: frame.midX, y: frame.midY)
             if stowed {
-                FloatingTab(onResume: { session.playerMode = .floating }, onClose: closePlayer)
+                FloatingTab(onResume: { session?.playerMode = .floating }, onClose: closePlayer)
                     .highPriorityGesture(DragGesture(minimumDistance: 6, coordinateSpace: .global)
                         .updating($tabDrag) { drag, offset, _ in offset = drag.translation }
                         .onEnded { drag in
@@ -381,7 +402,7 @@ struct PlayerView: View {
                          onToggle: {
                              if terminal { onRetry() } else { playback.toggle() }
                          }, onSeek: { playback.seek($0, precise: true); reveal() },
-                         onStow: stow, onExpand: { session.playerMode = .fullScreen },
+                         onStow: stow, onExpand: { session?.playerMode = .fullScreen },
                          onResize: resizeWindow, onScrubbing: { floatingScrubbing = $0; reveal() })
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
     }
@@ -398,10 +419,11 @@ struct PlayerView: View {
     }
 
     private func stow() {
-        guard playback.ready && !terminal else { closePlayer(); return }
+        guard inboxItem?.busy != true else { return }
+        guard librarySession != nil, playback.ready && !terminal else { closePlayer(); return }
         cancelGestures()
         playback.pause()
-        session.playerMode = .stowed
+        session?.playerMode = .stowed
     }
 
     private var switching: some View {
@@ -426,7 +448,7 @@ struct PlayerView: View {
 
     private func begin(_ source: BeachSource, preference: EmbyPlaybackMode = .direct, restart: Bool = false,
                        choice: Film? = nil) {
-        guard transfer == nil, playback.ready else { return }
+        guard librarySession != nil, transfer == nil, playback.ready else { return }
         let position = playback.livePosition
         let playing = playback.playing
         cancelGestures()
@@ -436,18 +458,21 @@ struct PlayerView: View {
     }
 
     private func abortTransfer() {
-        transfer?.abort()
+        guard let request = transfer else { return }
+        request.abort()
+        playback.trackTeardown(of: request.player)
         transfer = nil
     }
 
     private func recover(_ request: SourceTransfer) {
         guard transfer === request else { return }
         abortTransfer()
-        if request.wasPlaying && !terminal && !session.erased { playback.player.play() }
+        if request.wasPlaying && !terminal && librarySession?.erased == false { playback.player.play() }
         reveal()
     }
 
     private func handoff(_ request: SourceTransfer) async {
+        guard let library = librarySession else { abortTransfer(); return }
         // URLSession's inactivity timeout alone cannot bound a slow trickle of response data.
         let deadline = Task { @MainActor in
             do { try await Task.sleep(for: .seconds(45)) } catch { return }
@@ -459,12 +484,12 @@ struct PlayerView: View {
         defer { deadline.cancel() }
         do {
             let target = request.choice ?? film
-            let link = try await request.prepare(session: session, film: target, cacheMS: cacheMS)
+            let link = try await request.prepare(session: library, film: target, cacheMS: cacheMS)
             // Probe and seek can take seconds. Leave the old player in place if
             // the selected version disappeared before the handoff.
-            let selected = try await session.sourceChoice(request.source, for: target)
+            let selected = try await library.sourceChoice(request.source, for: target)
             try Task.checkCancellation()
-            guard transfer === request, phase == .active, !terminal, !session.erased else { recover(request); return }
+            guard transfer === request, phase == .active, !terminal, !library.erased else { recover(request); return }
             onStop(playback.position)
             subtitles.changedSource()
             playback.subtitleIndex = subtitles.vlcIndex
@@ -480,7 +505,7 @@ struct PlayerView: View {
         } catch {
             guard transfer === request else { return }
             recover(request)
-            if !Task.isCancelled, !(error is CancellationError), !session.erased {
+            if !Task.isCancelled, !(error is CancellationError), !library.erased {
                 let detail = (error as? BeachError)?.message
                 sourceError = SwitchError(request: request, restart: (error as? SourceProbeError) == .cannotSeek,
                                           detail: detail.map { $0 + " 已保留原片源。" })
@@ -490,10 +515,11 @@ struct PlayerView: View {
 
     private var playerSheets: some View {
         switching
-        .task(id: "\(film.id):\(film.selectedSource?.id ?? ""):\(session.markerRevision)") {
+        .task(id: "\(film.id):\(film.selectedSource?.id ?? ""):\(librarySession?.markerRevision ?? 0)") {
+            guard let library = librarySession else { return }
             let source = film.selectedSource?.id ?? ""
             do {
-                let values = try await session.viewing.marks(filmID: film.id, sourceID: source)
+                let values = try await library.viewing.marks(filmID: film.id, sourceID: source)
                 if !Task.isCancelled { viewingMarks = values }
             } catch {
                 if !Task.isCancelled { viewingMarks = []; notify("exclamationmark.circle", "无法读取标记") }
@@ -531,7 +557,7 @@ struct PlayerView: View {
     private var subtitledPlayer: some View {
         playerSheets
             .task(id: playback.ready && !terminal) {
-                guard playback.ready && !terminal else { return }
+                guard librarySession != nil, playback.ready && !terminal else { return }
                 await subtitles.match {
                     try await XunleiSubtitles.search(title: film.title, code: film.code ?? "")
                 }
@@ -554,19 +580,25 @@ struct PlayerView: View {
     }
 
     private func startVideo() async {
-        guard !session.erased else { return }
+        guard librarySession?.erased != true else { return }
         let candidate: VideoPlayback?
         do {
             candidate = allowSegments && embyRoute?.hls != true
-                ? try await session.videos.open(url: url, film: film, direct: isDirect) : nil
+                ? try await librarySession?.videos.open(url: url, film: film, direct: isDirect) : nil
         } catch { return }
-        guard !Task.isCancelled, !session.erased else { candidate?.stop(); return }
+        guard !Task.isCancelled, librarySession?.erased != true else { candidate?.stop(); return }
         stream = candidate
         let mediaURL = candidate?.url ?? url
+        if librarySession == nil, subtitles.onlineEnabled {
+            subtitles = SubtitleSession(onlineEnabled: false)
+        }
         playback.speed = Float(rate)
-        playback.start(mediaURL, direct: isDirect, at: startAt, cacheMS: cacheMS,
-                       bitrate: film.selectedSource?.bitrate, disk: candidate != nil, progress: onProgress)
-        frames.prepare(url: mediaURL, direct: isDirect)
+        playback.start(mediaURL, direct: isDirect, at: startAt, pendingStart: pendingStart, cacheMS: cacheMS,
+                       bitrate: film.selectedSource?.bitrate, disk: candidate != nil, userAgent: customUserAgent,
+                       inbox: inboxItem != nil, progress: onProgress)
+        // Preview readers use the library User-Agent, which can invalidate a signed Inbox URL.
+        if inboxItem == nil { frames.prepare(url: mediaURL, direct: isDirect) }
+        if inboxItem != nil, phase == .background { playback.background(continueAudio: backgroundAudio) }
         configureRemote()
         while !terminal && playback.firstFrameMS == nil {
             let paused = phase != .active || stowed || (playback.ready && !playback.playing)
@@ -576,8 +608,8 @@ struct PlayerView: View {
     }
 
     private func sampleVideo() async {
-        if let current = stream {
-            let status = await session.videos.sample(current, position: playback.position, duration: playback.duration,
+        if let current = stream, let library = librarySession {
+            let status = await library.videos.sample(current, position: playback.position, duration: playback.duration,
                 active: phase == .active && playback.ready && playback.playing && transfer == nil && !terminal && !stowed,
                 scrubbing: scrub != nil)
             guard current === stream, !Task.isCancelled else { return }
@@ -591,7 +623,7 @@ struct PlayerView: View {
     private var playbackLifecycle: some View {
         subtitledPlayer
         .onAppear {
-            session.registerActivePlayer(playerToken)
+            if inboxItem == nil { session?.registerActivePlayer(playerToken) }
             previousIdle = UIApplication.shared.isIdleTimerDisabled
             UIApplication.shared.isIdleTimerDisabled = true
         }
@@ -605,9 +637,9 @@ struct PlayerView: View {
         }
         .task(id: playback.firstFrameMS == nil ? nil : ObjectIdentifier(playback.player)) {
             // Both engines can report ready before the first decoded frame.
-            guard playback.firstFrameMS != nil, session.playing?.id == film.id else { return }
+            guard playback.firstFrameMS != nil, let library = librarySession, library.playing?.id == film.id else { return }
             do {
-                try await session.videos.didDisplay(filmID: film.id, stream: stream)
+                try await library.videos.didDisplay(filmID: film.id, stream: stream)
             } catch is CancellationError {
                 return
             } catch {
@@ -615,16 +647,22 @@ struct PlayerView: View {
             }
         }
         .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = previousIdle
+            if inboxItem == nil || session?.playing == nil {
+                UIApplication.shared.isIdleTimerDisabled = previousIdle
+            }
             if independentBrightness { levels.restoreBrightness() }
             remote.end()
             abortTransfer()
             frames.reset()
             stream?.stop()
             stream = nil
-            playback.stop()
+            let token = playerToken
+            let library = librarySession
+            playback.stop { library?.unregisterActivePlayer(token) }
             onStop(playback.position)
-            session.unregisterActivePlayer(playerToken)
+            if inboxItem != nil, session?.playing == nil {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
         }
         .task {
             if embyRoute != nil {
@@ -665,7 +703,7 @@ struct PlayerView: View {
             if !enabled && panel == .frames { panel = nil }
         }
         .onChange(of: scrub) { _, target in
-            if let target, fullScreen, previewEnabled, phase == .active, !terminal {
+            if let target, inboxItem == nil, fullScreen, previewEnabled, phase == .active, !terminal {
                 frames.request(seconds: target, duration: playback.duration, waitForRest: scrubFrom != nil)
             } else {
                 frames.hide()
@@ -676,6 +714,7 @@ struct PlayerView: View {
     private var playbackState: some View {
         previewLifecycle
         .onChange(of: phase) { _, next in
+            guard !stoppedForDeletion else { return }
             if next != .active { cancelGestures() }
             if next == .background {
                 if let transfer { recover(transfer) }
@@ -689,7 +728,7 @@ struct PlayerView: View {
                 playback.foreground(resume: resumeForeground && !stowed)
             }
         }
-        .onChange(of: session.playerMode) { old, mode in
+        .onChange(of: librarySession?.playerMode) { old, mode in
             controlTimer.menu = nil
             cancelGestures()
             floatingScrubbing = false
@@ -722,7 +761,8 @@ struct PlayerView: View {
     }
 
     private func updateIdleTimer() {
-        UIApplication.shared.isIdleTimerDisabled = previousIdle || (!stowed && (playback.playing || !idleAfterPause))
+        guard inboxItem == nil || session?.playing == nil else { return }
+        UIApplication.shared.isIdleTimerDisabled = previousIdle || (!stowed && !stoppedForDeletion && (playback.playing || !idleAfterPause))
     }
 
     var body: some View {
@@ -770,7 +810,7 @@ struct PlayerView: View {
             guard let countdown = controlTimer.id, hideDelay > 0 else { return }
             do { try await Task.sleep(for: .seconds(hideDelay)) } catch { return }
             guard !Task.isCancelled, controlTimer.id == countdown else { return }
-            if !voiceOver && (playback.playing || locked) && scrub == nil && !floatingScrubbing && panel == nil && !showingMarks && !settingsOpen && sharedFrame == nil {
+            if !voiceOver && inboxItem?.busy != true && (playback.playing || locked) && scrub == nil && !floatingScrubbing && panel == nil && !showingMarks && !settingsOpen && sharedFrame == nil {
                 withAnimation(ease) { visible = false }
             }
         }
@@ -1012,15 +1052,41 @@ struct PlayerView: View {
         .help(label)
     }
 
+    private func inboxActions(_ item: InboxItem) -> some View {
+        InboxTaskActions(item: item, beforeDelete: {
+            playback.stop()
+            stoppedForDeletion = true
+            updateIdleTimer()
+        }, onDeleted: closePlayer)
+        .disabled(retryingInbox)
+        .buttonStyle(.bordered)
+        .tint(.white)
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .frame(minHeight: 44)
+    }
+
+    private func networkInTopBar(wide: Bool, width: CGFloat) -> Bool {
+        wide && width >= (inboxItem == nil ? 620 : 860)
+    }
+
     private func topBar(wide: Bool, width: CGFloat, landscape: Bool) -> some View {
         let fill = PlaybackGeometry.fillScale(video: playback.videoSize, screen: videoViewport)
         let enlarged = (customScale ?? rememberedScale(wide: landscape, fill: fill)) > 1.001
+        let inlineActions = wide && width >= 620
         return VStack(spacing: 0) {
             PlayerStatusLine(title: showTitle ? title : "")
                 .padding(.horizontal, 10)
+            if let inboxItem, !inlineActions {
+                inboxActions(inboxItem)
+            }
             HStack(spacing: wide ? 6 : 0) {
-                tool("xmark", playback.ready ? "暂停并收起" : "退出播放", action: stow)
-                if film.selectedSource != nil {
+                if let inboxItem {
+                    tool("xmark", "退出播放", action: closePlayer).disabled(inboxItem.busy)
+                } else {
+                    tool("xmark", playback.ready ? "暂停并收起" : "退出播放", action: stow)
+                }
+                if librarySession != nil && film.selectedSource != nil {
                     Button { panel = .sources } label: {
                         Text("片源").font(.subheadline.weight(.semibold)).lineLimit(1)
                             .minimumScaleFactor(0.7).frame(width: 44, height: 44).contentShape(Rectangle())
@@ -1029,8 +1095,11 @@ struct PlayerView: View {
                 }
                 PlayerRoutePicker().frame(width: 44, height: 44)
                 Spacer(minLength: 0)
-                if playback.ready && wide && width >= 620 && showNetwork && !playback.stalled {
+                if playback.ready && networkInTopBar(wide: wide, width: width) && showNetwork && !playback.stalled {
                     networkStatus.padding(.trailing, 6)
+                }
+                if let inboxItem, inlineActions {
+                    inboxActions(inboxItem).layoutPriority(1)
                 }
                 if showScale && wide {
                     tool(enlarged ? "arrow.down.right.and.arrow.up.left.circle" : "arrow.up.left.and.arrow.down.right.circle",
@@ -1086,7 +1155,7 @@ struct PlayerView: View {
     }
 
     private func saveMoment() {
-        guard let source = film.selectedSource, playback.ready, !terminal, transfer == nil,
+        guard let library = librarySession, let source = film.selectedSource, playback.ready, !terminal, transfer == nil,
               !capturingMoment, snapshotPath == nil else { return }
         let mark = ViewingMark(id: UUID(), date: Date(), filmID: film.id, sourceID: source.id,
                                title: film.title, position: max(0, playback.livePosition))
@@ -1114,8 +1183,8 @@ struct PlayerView: View {
                 }
             }
             do {
-                try await session.viewing.addMoment(mark, jpeg: jpeg)
-                session.momentRevision += 1
+                try await library.viewing.addMoment(mark, jpeg: jpeg)
+                library.momentRevision += 1
                 haptic += 1
                 let text = jpeg == nil ? "已保存时间点" : "已收藏精彩时刻"
                 notify("bookmark.fill", text + " · " + PlaybackGeometry.timestamp(mark.position))
@@ -1124,14 +1193,14 @@ struct PlayerView: View {
     }
 
     private func recordMark() {
-        guard playback.ready, !terminal, transfer == nil else { return }
+        guard let library = librarySession, playback.ready, !terminal, transfer == nil else { return }
         let mark = ViewingMark(id: UUID(), date: Date(), filmID: film.id,
                                sourceID: film.selectedSource?.id ?? "", title: film.title,
                                position: max(0, playback.livePosition))
         Task {
             do {
-                try await session.viewing.add(mark)
-                session.marksChanged()
+                try await library.viewing.add(mark)
+                library.marksChanged()
                 haptic += 1
                 notify("heart.fill", PlaybackGeometry.timestamp(mark.position))
                 reveal()
@@ -1152,11 +1221,13 @@ struct PlayerView: View {
 
     private func moreActions(wide: Bool, width: CGFloat, landscape: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            menuAction("爱心记录（\(viewingMarks.count)）", "heart.text.square") { showingMarks = true }
-            menuAction("本片精彩时刻", "bookmark.fill") { panel = .moments }
-                .disabled(film.selectedSource == nil || transfer != nil)
+            if librarySession != nil {
+                menuAction("爱心记录（\(viewingMarks.count)）", "heart.text.square") { showingMarks = true }
+                menuAction("本片精彩时刻", "bookmark.fill") { panel = .moments }
+                    .disabled(film.selectedSource == nil || transfer != nil)
+            }
             if !wide {
-                if fullTimeline {
+                if librarySession != nil && fullTimeline {
                     menuAction("全片画面", "rectangle.grid.2x2") { panel = .frames }
                         .disabled(!canBrowseFrames)
                 }
@@ -1175,10 +1246,12 @@ struct PlayerView: View {
                 if showLock {
                     menuAction("锁定控制", "lock.open") { locked = true }.disabled(!playback.ready)
                 }
-                menuAction("添加爱心记录", "heart.badge.plus", action: recordMark)
-                    .disabled(!playback.ready || terminal || transfer != nil)
+                if librarySession != nil {
+                    menuAction("添加爱心记录", "heart.badge.plus", action: recordMark)
+                        .disabled(!playback.ready || terminal || transfer != nil)
+                }
             }
-            if width < 440 {
+            if librarySession != nil && width < 440 {
                 menuAction("收藏精彩时刻", "bookmark", action: saveMoment).disabled(!canSaveMoment)
             }
             menuAction("截取当前画面", "camera") {
@@ -1187,10 +1260,10 @@ struct PlayerView: View {
             }
             .disabled(!playback.ready || snapshotPath != nil || capturingMoment)
             Divider()
+            if playback.ready, !terminal, !audioTracks.isEmpty {
+                menuAction("音轨", "waveform") { panel = .audio }
+            }
             if let mpv = playback.player.mpv, playback.ready, !terminal {
-                if !mpv.state.audio.isEmpty {
-                    menuAction("音轨", "waveform") { panel = .audio }
-                }
                 if MPVPictureInPicture.supported {
                     menuAction(mpv.inPictureInPicture ? "退出画中画" : "系统画中画", "pip") {
                         mpv.togglePiP(onStop: { [weak playback] in
@@ -1203,9 +1276,11 @@ struct PlayerView: View {
                 }
             }
             menuAction("播放信息", "waveform.path.ecg") { panel = .diagnostics }
-            menuAction("播放器设置", "gearshape") { settingsOpen = true }
-            menuAction("AI 助手", "sparkles") { panel = .assistant }
-            if playback.ready && !showPlay {
+            if librarySession != nil {
+                menuAction("播放器设置", "gearshape") { settingsOpen = true }
+                menuAction("AI 助手", "sparkles") { panel = .assistant }
+            }
+            if playback.ready && !terminal && !showPlay {
                 menuAction(playback.playing ? "暂停" : "播放", playback.playing ? "pause" : "play") {
                     playback.toggle()
                 }
@@ -1281,9 +1356,11 @@ struct PlayerView: View {
     private func transportRow(wide: Bool, width: CGFloat) -> some View {
         HStack(spacing: 0) {
             HStack(spacing: wide ? 6 : 0) {
-                tool("film", "影片操作与片单") { controlTimer.menu = .filmActions }
+                if librarySession != nil {
+                    tool("film", "影片操作与片单") { controlTimer.menu = .filmActions }
+                }
                 if width >= 352 && showLock { lockButton.disabled(!playback.ready) }
-                if wide || width >= 440 {
+                if librarySession != nil && (wide || width >= 440) {
                     tool("bookmark", "收藏精彩时刻", action: saveMoment)
                         .disabled(!canSaveMoment)
                 }
@@ -1291,19 +1368,21 @@ struct PlayerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             transport(wide: wide).fixedSize()
             HStack(spacing: wide ? 6 : 0) {
-                if wide && fullTimeline {
+                if librarySession != nil && wide && fullTimeline {
                     tool("rectangle.grid.2x2", "全片画面") { panel = .frames }
                         .disabled(!canBrowseFrames)
                 }
-                if width >= 352 {
+                if librarySession != nil && width >= 352 {
                     ViewingMarkButton(action: recordMark)
                         .disabled(!playback.ready || terminal || transfer != nil)
                         .contextMenu {
                             Button("爱心记录（\(viewingMarks.count)）", systemImage: "heart.text.square") { showingMarks = true }
                         }
                 }
-                tool("pip.enter", "小窗播放") { session.playerMode = .floating }
-                    .disabled(!playback.ready)
+                if let library = librarySession {
+                    tool("pip.enter", "小窗播放") { library.playerMode = .floating }
+                        .disabled(!playback.ready)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
@@ -1323,7 +1402,7 @@ struct PlayerView: View {
     private func bottomBar(wide: Bool, width: CGFloat) -> some View {
         VStack(spacing: 0) {
             if playback.ready && showNetwork && !playback.stalled &&
-                ((wide && width < 620) || (!wide && !osdLandscapeOnly)) {
+                !networkInTopBar(wide: wide, width: width) && (wide || !osdLandscapeOnly) {
                 networkStatus.frame(maxWidth: .infinity, alignment: .trailing)
                     .opacity(scrub == nil ? 1 : 0)
             }
@@ -1331,7 +1410,7 @@ struct PlayerView: View {
                            bufferedEnd: playback.bufferedEnd, cached: stream == nil ? nil : snapshot.ranges,
                            marks: viewingMarks,
                            seekable: playback.seekable, preview: $scrub,
-                           frames: frames, showPreview: previewEnabled, previewOrigin: scrubFrom,
+                           frames: frames, showPreview: inboxItem == nil && previewEnabled, previewOrigin: scrubFrom,
                            onEnd: finishScrub, onStep: { skip($0) })
                 .padding(.horizontal, 8)
                 .zIndex(1)
@@ -1367,21 +1446,35 @@ struct PlayerView: View {
 
     private var endState: some View {
         VStack(spacing: 14) {
-            Text(playback.failed ? (embyRelay && playback.startupTimedOut ? "Emby 中转连接超时" : "无法播放，请检查网络或片源") : "播放完毕")
-                .font(.headline)
-            if playback.failed && showStartup {
+            if stoppedForDeletion {
+                Text(inboxItem?.busy == true ? "正在删除…" : "播放已停止").font(.headline)
+            } else {
+                Text(playback.failed ? (embyRelay && playback.startupTimedOut ? "Emby 中转连接超时" : "无法播放，请检查网络或片源") : "播放完毕")
+                    .font(.headline)
+            }
+            if playback.failed && showStartup && !stoppedForDeletion {
                 Text(playback.traffic.hasData
                      ? "已接收 \(playback.traffic.receivedText ?? "")，播放中断"
                      : "尚未收到视频数据")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
             Button {
-                playback.stop()
-                onRetry()
+                if let inboxItem {
+                    retryingInbox = true
+                    playback.stop { [playback] in
+                        guard !inboxItem.deleted else { return }
+                        onProgress(playback.effectivePosition, playback.duration, playback.ended, 0, 0, [:])
+                        onRetry()
+                    }
+                } else {
+                    playback.stop()
+                    onRetry()
+                }
             } label: {
-                Label(playback.failed ? "重新连接" : "重新播放", systemImage: "arrow.clockwise")
+                Label(playback.failed || stoppedForDeletion ? "重新连接" : "重新播放", systemImage: "arrow.clockwise")
             }
             .buttonStyle(.borderedProminent)
+            .disabled(retryingInbox || inboxItem?.busy == true || inboxItem?.deleted == true || inboxItem?.task.playable == false)
             .foregroundStyle(.black)
             if playback.failed, let routeAction {
                 Button(routeAction) {
@@ -1401,8 +1494,21 @@ struct PlayerView: View {
         playback.seek(seconds, precise: true)
     }
 
+    private var audioTracks: [PlayerTrack] {
+        if let mpv = playback.player.mpv {
+            return mpv.state.audio.map { PlayerTrack(id: $0.id, name: $0.name) }
+        }
+        guard let vlc = playback.player.vlc else { return [] }
+        let indexes: [Any]? = vlc.audioTrackIndexes
+        let names: [Any]? = vlc.audioTrackNames
+        return zip(indexes ?? [], names ?? []).compactMap { index, label in
+            guard let id = index as? NSNumber, id.int32Value >= 0, let name = label as? String else { return nil }
+            return PlayerTrack(id: id.int32Value, name: name)
+        }
+    }
+
     @ViewBuilder private func options(_ detail: PlayerPanel) -> some View {
-        if (detail == .frames || detail == .moments), let source = film.selectedSource {
+        if librarySession != nil, (detail == .frames || detail == .moments), let source = film.selectedSource {
             NavigationStack {
                 Group {
                     if detail == .frames, let timeline = FrameTimeline(duration: playback.duration, interval: frameInterval) {
@@ -1419,15 +1525,18 @@ struct PlayerView: View {
             .presentationDetents([.medium, .large])
         } else if detail == .audio {
             NavigationStack {
-                List(playback.player.mpv?.state.audio ?? [], id: \.id) { track in
+                List(audioTracks) { track in
                     Button {
                         playback.player.mpv?.selectAudio(track.id)
+                        playback.player.vlc?.currentAudioTrackIndex = track.id
                         panel = nil
                     } label: {
                         HStack {
                             Text(track.name).foregroundStyle(.primary)
                             Spacer()
-                            if playback.player.mpv?.state.aid == track.id { Image(systemName: "checkmark") }
+                            if (playback.player.mpv?.state.aid ?? playback.player.vlc?.currentAudioTrackIndex) == track.id {
+                                Image(systemName: "checkmark")
+                            }
                         }
                     }
                 }
@@ -1441,7 +1550,7 @@ struct PlayerView: View {
                               route: embyRoute?.label ?? (isDirect ? "视频直连" : "经 Beach 中转"),
                               host: PlaybackDiagnostics.host(url), segmented: stream != nil,
                               memoryOnly: embyRelay, sourceBitrate: film.selectedSource?.bitrate)
-        } else if detail == .sources {
+        } else if detail == .sources, librarySession != nil {
             SourceChooser(film: film, current: film.selectedSource?.id, position: playback.position,
                           cancel: { panel = nil }) { selected in
                 guard let source = selected.selectedSource else { return }
@@ -1453,7 +1562,7 @@ struct PlayerView: View {
                     begin(source, preference: mode, choice: selected)
                 }
             }
-        } else if detail == .assistant {
+        } else if detail == .assistant, librarySession != nil {
             NavigationStack {
                 BeachAssistant(film: film)
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { panel = nil } } }
@@ -1571,6 +1680,8 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var staleSeekPositions: Set<Double> = []
     private let seekQueue = DispatchQueue(label: "app.beach.playback.seek", qos: .userInitiated)
     private var queuedSeek: DispatchWorkItem?
+    private var pendingTeardowns = 0
+    private var teardownWaiters: [() -> Void] = []
     private var lastBytes: (input: Int32, demux: Int32) = (0, 0)
     @Published private(set) var position: Double = 0
     private var audioRecovery = AudioTrackRecovery()
@@ -1578,8 +1689,11 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     var subtitleIndex: Int32?
     var subtitleDelay = 0
     @Published var speed: Float = 1 { didSet { setRate(speed) } }
-    private var resume: Double = 0
+    // Zero is an explicit rewind. Only nil means there is no outstanding target.
+    private var pendingResume: Double?
+    var effectivePosition: Double { pendingResume ?? position }
     private var started = false
+    private var isInbox = false
     private var lastSave = Date()
     private var progress: ((Double, Double, Bool, Double, Int, [Date: Double]) -> Void)?
     private var watch = WatchMeter()
@@ -1602,7 +1716,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     private func sampleWatch(at seconds: Double, rate: Float? = nil) {
         // A pending seek exposes the requested position before the decoder gets there.
-        guard playing, advanced, progress != nil, !ended, !failed, seekStarted == nil, resume == 0 else { return }
+        guard playing, advanced, progress != nil, !ended, !failed, seekStarted == nil, pendingResume == nil else { return }
         watch.sample(position: seconds, rate: Double(rate ?? player.rate), uptime: ProcessInfo.processInfo.systemUptime)
     }
 
@@ -1629,6 +1743,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         cancelQueuedSeek()
         subtitles = []
         player.stop()
+        trackTeardown(of: player)
         player = request.player
         firstPicture = request.firstPicture
         firstFrameMS = firstPicture.milliseconds
@@ -1637,7 +1752,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         watch = WatchMeter()
         seekStarted = nil
         staleSeekPositions.removeAll()
-        resume = 0
+        pendingResume = nil
         position = request.target
         duration = player.duration
         if duration <= 0 { duration = request.source.duration ?? 0 }
@@ -1663,22 +1778,24 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         updateSubtitles()
     }
 
-    func start(_ url: URL, direct: Bool, at start: Double, cacheMS: Int, bitrate: Int?, disk: Bool,
+    func start(_ url: URL, direct: Bool, at start: Double, pendingStart: Double? = nil, cacheMS: Int,
+               bitrate: Int?, disk: Bool, userAgent: String? = nil, inbox: Bool = false,
                progress: @escaping (Double, Double, Bool, Double, Int, [Date: Double]) -> Void) {
         guard self.progress == nil else { return }
         self.progress = progress
+        isInbox = inbox
         usesDisk = disk
         traffic.reset()
         bufferMS = cacheMS
         sourceBitrate = bitrate
         buffer.reset(at: 0, cacheMS: cacheMS, bitrate: bitrate)
         loadingStage = .connecting
-        resume = start
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback)
-        try? session.setPreferredIOBufferDuration(0.015)
-        try? session.setActive(true)
-        player.open(url, direct: direct, cacheMS: cacheMS, muted: false)
+        pendingResume = pendingStart ?? (start > 0 ? start : nil)
+        let audio = AVAudioSession.sharedInstance()
+        try? audio.setCategory(.playback, mode: .moviePlayback)
+        try? audio.setPreferredIOBufferDuration(0.015)
+        try? audio.setActive(true)
+        player.open(url, direct: direct, cacheMS: cacheMS, muted: false, userAgent: userAgent)
         observeEngine()
         firstPicture.start(at: ProcessInfo.processInfo.systemUptime)
         firstFrameMS = nil
@@ -1721,7 +1838,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         guard ready, !failed, !ended, progress != nil else { return }
         recordFirstPicture()
         let time = player.position
-        if time != position || duration == 0 || resume > 0 || seekStarted != nil {
+        if time != position || duration == 0 || pendingResume != nil || seekStarted != nil {
             updateTime(time)
         }
     }
@@ -1749,7 +1866,26 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         bufferedEnd = 0
     }
 
-    func stop() {
+    // Each engine also waits for its earlier route attempts. Keep discarded
+    // engines in the same handoff as the one still attached to the surface.
+    func trackTeardown(of engine: PlaybackEngine) {
+        pendingTeardowns += 1
+        engine.whenStopped { [self] in
+            pendingTeardowns -= 1
+            guard pendingTeardowns == 0 else { return }
+            let waiters = teardownWaiters
+            teardownWaiters.removeAll()
+            waiters.forEach { $0() }
+        }
+    }
+
+    func stop(completion: (() -> Void)? = nil) {
+        defer {
+            if let completion {
+                teardownWaiters.append(completion)
+                trackTeardown(of: player)
+            }
+        }
         guard progress != nil else { return }
         cancelQueuedSeek()
         if !ended && !failed {
@@ -1759,8 +1895,10 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
         progress = nil
         subtitles = []
+        if !isInbox {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
         player.stop()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     var hasPicture: Bool { player.displayed > 0 }
@@ -1842,8 +1980,8 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             suspendedVideoTrack = nil
         }
         // Re-prime the decoder from a seek point after video output was suspended.
-        let target = pending ?? recovery.target
-        if ready, seekable, self.resume == 0, target >= 0, target < duration {
+        let target = pendingResume ?? pending ?? recovery.target
+        if ready, seekable, target >= 0, target < duration {
             seek(target, manual: false, precise: true)
         }
         if recovery.play { player.play() }
@@ -1857,7 +1995,8 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     func seek(_ seconds: Double, manual: Bool = true, precise: Bool = false) {
         guard progress != nil, !ended, !failed, seekable, seconds.isFinite, duration.isFinite, duration > 0 else { return }
-        guard manual || seconds > 0 || position == 0 else { return }
+        guard !isInbox || ready else { return }
+        guard manual || seconds > 0 || (isInbox && pendingResume == 0) || position == 0 else { return }
         sampleWatch(at: livePosition)
         watch.interrupt(seek: manual)
         // Both engines can repeat the old time or finish a superseded short seek.
@@ -1871,7 +2010,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         resetBuffer()
         seekStarted = Date()
         lastTime = Date()
-        resume = 0
+        pendingResume = isInbox ? position : nil
         if let mpv = player.mpv { mpv.seek(position); return }
         guard let player = player.vlc else { return }
         cancelQueuedSeek()
@@ -1884,11 +2023,17 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             } else { player.position = Float(position / duration) }
         }
         queuedSeek = work
+        if isInbox {
+            work.notify(queue: .main) { [weak self, weak work] in
+                guard let self, self.queuedSeek === work else { return }
+                self.queuedSeek = nil
+            }
+        }
         seekQueue.async(execute: work)
     }
 
     private func save() {
-        guard !ended, !failed, duration > 0, resume == 0 else { return }
+        guard !ended, !failed, duration > 0, pendingResume == nil else { return }
         guard position > 0 || (position == 0 && watch.seeks > 0) else { return }
         guard let (watched, seeks, hours) = watch.drain(at: position) else { return }
         progress?(position, duration, false, watched, seeks, hours)
@@ -1909,6 +2054,14 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         guard seconds > 0 || (seconds == 0 && position == 0) else { return }
         guard !staleAfterRewind(seconds) else { return }
         if let seekStarted {
+            if let target = pendingResume {
+                // No timeout can turn a pre-seek sample into a successful Inbox resume.
+                if let mpv = player.mpv {
+                    guard mpv.seekSettled else { return }
+                } else {
+                    guard queuedSeek == nil, abs(seconds - target) <= (target == 0 ? 0.5 : 2) else { return }
+                }
+            }
             if seconds != position {
                 let recent = Date().timeIntervalSince(seekStarted) < 1.25
                 // Waiting for a source transfer can leave the old engine paused
@@ -1917,6 +2070,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 if recent && abs(position - seconds) > 2 { return }
             }
             self.seekStarted = nil
+            pendingResume = nil
         }
         if seconds > 0 && !staleSeekPositions.isEmpty { staleSeekPositions.removeAll() }
         lastTime = Date()
@@ -1926,13 +2080,13 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if seekable != (duration > 0 && player.isSeekable) {
             seekable = duration > 0 && player.isSeekable
         }
-        if resume > 0 && seekable {
-            let target = resume
-            resume = 0
-            if target < duration {
-                seek(target, manual: false)
+        if let resume = pendingResume, ready, seekable {
+            if resume < duration {
+                seek(resume, manual: false)
                 return
             }
+            // A refreshed stream may report a short provisional duration.
+            if !isInbox { pendingResume = nil }
         }
         position = seconds
         if !advanced && playing && seconds > 0 && hasPicture { advanced = true }
@@ -1972,7 +2126,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func finishPlayback(completed: Bool) {
         cancelQueuedSeek()
         sampleWatch(at: livePosition, rate: 0)
-        if completed {
+        if completed && !(isInbox && pendingResume != nil) {
             ended = true
             playing = false
             ready = false

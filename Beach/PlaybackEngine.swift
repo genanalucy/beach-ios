@@ -17,6 +17,8 @@ final class PlaybackEngine: NSObject, ObservableObject {
     let vlc: VLCMediaPlayer?
     @Published private(set) var mpv: MPVPlayback?
     private var originalVolume: Int32 = 100
+    private var pendingStops = 0
+    private var stopWaiters: [() -> Void] = []
 
     init(kernel: PlaybackKernel = .current) {
         self.kernel = kernel
@@ -37,12 +39,12 @@ final class PlaybackEngine: NSObject, ObservableObject {
         set { mpv?.rate = newValue; vlc?.rate = newValue }
     }
 
-    func open(_ url: URL, direct: Bool, cacheMS: Int, muted: Bool) {
+    func open(_ url: URL, direct: Bool, cacheMS: Int, muted: Bool, userAgent: String? = nil) {
         if let vlc {
             let media = VLCMedia(url: url)
             PlaybackDecoder.configure(media, cacheMS: cacheMS)
             if direct {
-                let agent = RedirectTarget.playbackUserAgent
+                let agent = userAgent ?? RedirectTarget.playbackUserAgent
                 vlc.libraryInstance.setHumanReadableName("Beach", withHTTPUserAgent: agent)
                 media.addOption(":http-user-agent=\(agent)")
             }
@@ -53,7 +55,7 @@ final class PlaybackEngine: NSObject, ObservableObject {
                 audio?.volume = 0
             }
         } else {
-            mpv = MPVPlayback(url: url, direct: direct, cacheMS: cacheMS, muted: muted)
+            mpv = MPVPlayback(url: url, direct: direct, cacheMS: cacheMS, muted: muted, userAgent: userAgent)
         }
     }
 
@@ -68,12 +70,28 @@ final class PlaybackEngine: NSObject, ObservableObject {
     func start() { mpv?.start(); vlc?.play() }
     func play() { mpv?.play(); vlc?.play() }
     func pause() { mpv?.pause(); vlc?.pause() }
-    func stop(detach: Bool = true) {
-        mpv?.onChange = nil
-        mpv?.stop()
-        mpv = nil
+    func stop(detach: Bool = true, completion: (() -> Void)? = nil) {
+        if let mpv {
+            pendingStops += 1
+            self.mpv = nil
+            mpv.stop { [self] in
+                pendingStops -= 1
+                guard pendingStops == 0 else { return }
+                let waiters = stopWaiters
+                stopWaiters.removeAll()
+                waiters.forEach { $0() }
+            }
+        }
         vlc?.delegate = nil
         vlc?.stop()
         if detach { vlc?.drawable = nil }
+        whenStopped(completion)
+    }
+
+    // Timeout, retry or close can start teardown before the view disappears.
+    func whenStopped(_ completion: (() -> Void)?) {
+        guard let completion else { return }
+        if pendingStops == 0 { completion() }
+        else { stopWaiters.append(completion) }
     }
 }

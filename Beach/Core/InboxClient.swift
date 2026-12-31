@@ -8,7 +8,7 @@ import Glibc
 import FoundationNetworking
 #endif
 
-struct InboxConfig: Sendable {
+struct InboxConfig: Sendable, Equatable {
     let address: String
     let token: String
 
@@ -188,6 +188,9 @@ struct InboxTask: Identifiable, Codable, Sendable {
     let canPromote: Bool
     let canDelete: Bool
     let metadata: InboxMetadata
+    private let rawEmbyItemId: String?
+    private let rawEmbyCode: String?
+    private let rawEmbyTitle: String?
     var stream: InboxStream?
 
     enum CodingKeys: String, CodingKey {
@@ -196,18 +199,86 @@ struct InboxTask: Identifiable, Codable, Sendable {
         case offlineProgress = "offline_progress", videoFilename = "video_filename", videoSize = "video_size"
         case errorMessage = "error_message", scrapeError = "scrape_error"
         case createdAt = "created_at", updatedAt = "updated_at", canPromote = "can_promote", canDelete = "can_delete"
+        case rawEmbyItemId = "emby_item_id", rawEmbyCode = "emby_code", rawEmbyTitle = "emby_title"
     }
+
+    var embyItemId: String { rawEmbyItemId ?? "" }
+    var embyCode: String { rawEmbyCode ?? "" }
+    var embyTitle: String { rawEmbyTitle ?? "" }
+    public var isInEmby: Bool { status == "in_emby" || !embyItemId.isEmpty }
 
     var title: String {
-        let name = metadata.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return name.isEmpty ? displayName : name
+        [metadata.title, embyTitle, displayName, videoFilename, embyCode]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? id
     }
 
-    var importing: Bool { ["queued", "offlining", "generating_strm"].contains(status) }
-    var promotionFailed: Bool { status == "promoting" && !errorMessage.isEmpty }
+    var statusLabel: String {
+        if isInEmby { return "已在 Emby" }
+        switch status {
+        case "queued": return "排队中"
+        case "offlining": return "离线中 \(Int(offlineProgress))%"
+        case "generating_strm": return "生成 STRM"
+        case "promoting": return promotionFailed ? "转入失败" : "转入中"
+        case "promoted": return "已转入 Emby"
+        case "failed": return "失败"
+        default:
+            switch scrapeStatus {
+            case "scraping": return "可播放·刮削中"
+            case "failed": return "可播放·刮削失败"
+            case "done": return "已刮削"
+            default: return playable ? "可播放" : "处理中"
+            }
+        }
+    }
+
+    var importing: Bool { !isInEmby && ["queued", "offlining", "generating_strm"].contains(status) }
+    var promotionFailed: Bool { !isInEmby && status == "promoting" && !errorMessage.isEmpty }
     var needsRefresh: Bool {
+        if isInEmby { return false }
         if status == "promoting" { return !promotionFailed }
         return importing || scrapeStatus == "scraping"
+    }
+
+    public static func matchEmbyFilm(in films: [Film], itemId: String, code: String) -> Film? {
+        if !itemId.isEmpty {
+            for film in films {
+                // BeachSource.id includes the media version. The Inbox sends the parent item ID.
+                if let source = film.playbackSources.first(where: { $0.itemID == itemId }) {
+                    if let selected = film.playbackSources.first(where: { $0.id == film.sourceKey && $0.itemID == itemId }) {
+                        return film.selecting(selected)
+                    }
+                    return film.selecting(source)
+                }
+            }
+        }
+        let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else { return nil }
+        if let match = films.first(where: {
+            $0.code?.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(code) == .orderedSame
+        }) { return match }
+        return films.first { film in
+            let title = film.title
+            guard let prefix = title.range(of: code, options: [.anchored, .caseInsensitive]) else { return false }
+            guard let next = title[prefix.upperBound...].first else { return true }
+            return !next.isLetter && !next.isNumber
+        }
+    }
+}
+
+extension EmbyStore {
+    func inboxFilm(itemId: String, code: String) async throws -> Film? {
+        if missingIndex { try? await hydrate() }
+        guard !erased, !Task.isCancelled else { throw CancellationError() }
+        if !itemId.isEmpty {
+            if itemGroups[itemId] == nil { try await resolveInboxItem(itemId) }
+            guard !erased, !Task.isCancelled else { throw CancellationError() }
+            if let group = itemGroups[itemId], let card = cards[group] {
+                return InboxTask.matchEmbyFilm(in: [card], itemId: itemId, code: "")
+            }
+        }
+        guard !code.isEmpty else { return nil }
+        return InboxTask.matchEmbyFilm(in: all, itemId: "", code: code)
     }
 }
 
@@ -259,6 +330,8 @@ final class InboxClient: Sendable {
         self.config = config
         self.session = session ?? Self.shared
     }
+
+    func uses(_ configuration: InboxConfig) -> Bool { config == configuration }
 
     func health() async throws -> InboxHealth {
         try await json("/v1/health", authenticated: false)

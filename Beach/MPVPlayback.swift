@@ -11,6 +11,7 @@ final class MPVPlayback {
     private var options: [String: String]
     private var started = false
     private var stopped = false
+    private var teardownFinished = false
     private var backgrounded = false
     private var pipOnly = false
     private var wantsPlay = true
@@ -48,6 +49,8 @@ final class MPVPlayback {
     var playing: Bool { ready && wantsPlay }
     var seekable: Bool { ready && state.seekable }
     var position: Double { state.position }
+    private var seekID: UInt64 = 0
+    var seekSettled: Bool { seekID != 0 && state.settledSeekID == seekID }
     var duration: Double { state.duration }
     var fps: Double { state.fps }
     var bytes: Int32 { Int32(truncatingIfNeeded: state.bytes) }
@@ -115,7 +118,8 @@ final class MPVPlayback {
 
     func seek(_ target: Double) {
         guard seekable, target.isFinite else { return }
-        client.seek(min(duration, max(target, 0)))
+        seekID &+= 1
+        client.seek(min(duration, max(target, 0)), id: seekID)
     }
 
     func cancelPendingSeek() { client.cancelPendingSeek() }
@@ -181,15 +185,25 @@ final class MPVPlayback {
         return UIImage(cgImage: image)
     }
 
-    func stop() {
-        guard !stopped else { return }
-        stopped = true
-        surface.cancelStart()
-        onChange = nil
-        pip?.onStop = nil
-        pip?.stop()
-        pip = nil
+    func stop(completion: (() -> Void)? = nil) {
+        guard !teardownFinished else { completion?(); return }
+        if !stopped {
+            stopped = true
+            surface.cancelStart()
+            onChange = nil
+            pip?.onStop = nil
+            pip?.stop()
+            pip = nil
+        }
+        guard started else {
+            teardownFinished = true
+            completion?()
+            return
+        }
         // The native window is an unretained pointer until mpv has finished destroying its renderer.
-        client.shutdown { [surface] in DispatchQueue.main.async { withExtendedLifetime(surface) {} } }
+        client.stop { [self] in
+            teardownFinished = true
+            completion?()
+        }
     }
 }

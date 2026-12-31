@@ -117,6 +117,9 @@ struct IndexedMovie: Codable {
     var library: EmbyLibrary
     var movie: EmbyMovie
 
+    // An item detail response does not establish membership in a selected library.
+    var playbackOnly: Bool { library.id.isEmpty }
+
     var key: String {
         if EmbyStore.isPart(movie) { return "item:" + movie.id }
         let ids = movie.providerIDs
@@ -664,8 +667,17 @@ actor EmbyStore {
         missingIndex = false
     }
 
+    func registerInboxMovie(_ movie: EmbyMovie) {
+        // Keep a transient card for selection, streaming and progress until a scan
+        // supplies the real library. Do not merge it into a same-code library card.
+        let id = beachID("item:" + movie.id)
+        groups[id] = [IndexedMovie(library: EmbyLibrary(id: "", name: "Emby"), movie: movie)]
+        project(id)
+    }
+
     func saveIndexUser(_ item: String) {
         guard !erased, let id = itemGroups[item], let rows = groups[id],
+              rows.first?.playbackOnly != true,
               FileManager.default.fileExists(atPath: indexFile.path) else { return }
         try? EmbyIndex(file: indexFile).write(rows.filter { $0.movie.id == item }, replacing: false)
     }
@@ -917,7 +929,7 @@ actor EmbyStore {
         for (item, last) in latest {
             guard let id = itemGroups[item], let previous = groups[id] else { continue }
             let incoming = rows[last]
-            for var row in previous where row.movie.id == item && row.library.id != incoming.library.id {
+            for var row in previous where !row.playbackOnly && row.movie.id == item && row.library.id != incoming.library.id {
                 // Only fill missing libraries. A provider correction moves all
                 // copies to the new card, leaving independent items in place.
                 guard earlierLibraries[item]?.contains(row.library.id) != true else { continue }
@@ -936,7 +948,7 @@ actor EmbyStore {
         for row in rows {
             let item = row.movie.id
             if let old = itemGroups[item] {
-                groups[old]?.removeAll { $0.movie.id == item && $0.library.id == row.library.id }
+                groups[old]?.removeAll { $0.movie.id == item && ($0.playbackOnly || $0.library.id == row.library.id) }
                 changed.insert(old)
             }
         }
@@ -965,11 +977,14 @@ actor EmbyStore {
     }
 
     func rebuild(_ rows: [IndexedMovie]) {
+        let incoming = Set(rows.map(\.movie.id))
+        let kept = erased ? [] : groups.values.flatMap { $0 }.filter { $0.playbackOnly && !incoming.contains($0.movie.id) }
         ranking = nil
         historyOrder = nil
         itemGroups.removeAll()
         searchText.removeAll(keepingCapacity: true)
         groups = Dictionary(grouping: rows) { beachID($0.key) }
+        for row in kept { groups[beachID("item:" + row.movie.id)] = [row] }
         cards.removeAll(keepingCapacity: true)
         historyDates.removeAll(keepingCapacity: true)
         extras.removeAll()
@@ -978,11 +993,12 @@ actor EmbyStore {
         // Group once for a full rebuild, preserving edit order within each item.
         let edits = Dictionary(grouping: local.pending, by: \.item)
         for id in ordered { project(id, edits: edits) }
+        for row in kept { project(beachID("item:" + row.movie.id), edits: edits) }
         indexRevision += 1
     }
 
     private func sortCards() {
-        ordered = groups.keys.sorted(by: catalogPrecedes)
+        ordered = groups.keys.filter { groups[$0]?.first?.playbackOnly != true }.sorted(by: catalogPrecedes)
     }
 
     private func catalogPrecedes(_ left: Int, _ right: Int) -> Bool {
@@ -1087,7 +1103,9 @@ actor EmbyStore {
             film.state.duration = latest.1.duration
             film.state.leaveRatio = latest.1.leaveRatio
         }
-        moveInHistory(id, order: hasHistory(film) ? (latest?.0.order ?? "") : nil)
+        if !chosen.playbackOnly {
+            moveInHistory(id, order: hasHistory(film) ? (latest?.0.order ?? "") : nil)
+        }
         cards[id] = film
         // The resume position and sort date must reflect the same pending edits.
         historyDates[id] = latest?.0
