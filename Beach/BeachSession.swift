@@ -29,6 +29,8 @@ final class BeachSession {
     var playerMode = PlayerMode.fullScreen
     private(set) var playerID = UUID()
     var playingSourceID: String?
+    private var activePlayerTokens: Set<UUID> = []
+    private var playerTeardownWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     var playing: Film? {
         didSet {
             startingMark = nil
@@ -39,6 +41,43 @@ final class BeachSession {
                 playingSourceID = playing.selectedSource?.id
             }
             playerMode = .fullScreen
+        }
+    }
+
+    func registerActivePlayer(_ token: UUID) {
+        activePlayerTokens.insert(token)
+    }
+
+    func unregisterActivePlayer(_ token: UUID) {
+        activePlayerTokens.remove(token)
+        guard activePlayerTokens.isEmpty else { return }
+        let waiters = playerTeardownWaiters.values
+        playerTeardownWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
+    private func cancelTeardownWaiter(_ id: UUID) {
+        playerTeardownWaiters.removeValue(forKey: id)?.resume()
+    }
+
+    func stopActivePlayback() async {
+        guard !Task.isCancelled else { return }
+        let shouldWait = playing != nil || !activePlayerTokens.isEmpty
+        playing = nil
+        guard shouldWait, !activePlayerTokens.isEmpty else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if activePlayerTokens.isEmpty || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    playerTeardownWaiters[waiterID] = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelTeardownWaiter(waiterID)
+            }
         }
     }
     var editingServer = false

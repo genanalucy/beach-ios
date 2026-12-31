@@ -19,7 +19,7 @@ final class MPVPlayback {
     private var pip: MPVPictureInPicture?
     var inPictureInPicture: Bool { pip?.active == true }
 
-    init(url: URL, direct: Bool, cacheMS: Int, muted: Bool) {
+    init(url: URL, direct: Bool, cacheMS: Int, muted: Bool, userAgent: String? = nil) {
         self.url = url
         self.muted = muted
         let software = UserDefaults.standard.bool(forKey: PlaybackDecoder.compatibilityKey)
@@ -37,7 +37,7 @@ final class MPVPlayback {
             "save-position-on-quit": "no", "autoload-files": "no"
         ]
         if let ca = Bundle.main.path(forResource: "mpv-ca", ofType: "pem") { options["tls-ca-file"] = ca }
-        if direct { options["user-agent"] = RedirectTarget.playbackUserAgent }
+        if direct { options["user-agent"] = userAgent ?? RedirectTarget.playbackUserAgent }
         options.merge(MPVQualityOptions.current().options) { _, selected in selected }
     }
 

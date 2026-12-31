@@ -18,6 +18,19 @@
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
     <string>$(MARKETING_VERSION)</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>app.beach.player.import</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>beach</string>
+            </array>
+        </dict>
+    </array>
     <key>BeachReleaseVersion</key>
     <string>$(MARKETING_VERSION)$(BEACH_RELEASE_SUFFIX)</string>
     <key>BeachFeedbackURL</key>
@@ -35,33 +48,13 @@
         <string>audio</string>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Beach 需要通过局域网连接 Emby、读取海报和播放视频。</string>
+    <string>Beach 需要通过局域网连接 Emby 和临时导入服务、读取海报和播放视频。</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>在你选择保存时，将当前视频截图写入相册。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key>
         <true/>
-        <key>NSAllowsLocalNetworking</key>
-        <true/>
-        <key>NSExceptionDomains</key>
-        <dict>
-            <key>10.0.0.0/8</key>
-            <dict>
-                <key>NSExceptionAllowsInsecureHTTPLoads</key>
-                <true/>
-            </dict>
-            <key>172.16.0.0/12</key>
-            <dict>
-                <key>NSExceptionAllowsInsecureHTTPLoads</key>
-                <true/>
-            </dict>
-            <key>192.168.0.0/16</key>
-            <dict>
-                <key>NSExceptionAllowsInsecureHTTPLoads</key>
-                <true/>
-            </dict>
-        </dict>
     </dict>
     <key>UIApplicationSceneManifest</key>
     <dict>

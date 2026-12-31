@@ -1,0 +1,361 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+struct InboxConfig: Sendable {
+    let address: String
+    let token: String
+
+    init(address: String, token: String) throws {
+        self.address = try Self.normalizedAddress(address)
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw BeachError("请填写有效的临时导入服务口令。")
+        }
+        self.token = trimmed
+    }
+
+    static func normalizedAddress(_ input: String) throws -> String {
+        let raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = raw.contains("://") ? raw : "http://" + raw
+        guard !raw.isEmpty, !address.contains("\\"), var parts = URLComponents(string: address),
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host?.lowercased(), !host.isEmpty, !host.contains("%"),
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              (1...65535).contains(parts.port ?? 80), !parts.path.contains("\\"),
+              !parts.path.contains("%"), !parts.path.split(separator: "/").contains("..") else {
+            throw BeachError("请填写有效的临时导入服务地址。")
+        }
+        try Self.checkHost(host)
+        parts.host = host
+        parts.scheme = scheme
+        while parts.path.hasSuffix("/") { parts.path.removeLast() }
+        guard let value = parts.url?.absoluteString else { throw BeachError("服务地址格式不正确。") }
+        return value
+    }
+
+    fileprivate static func checkHost(_ host: String) throws {
+        try Connection.checkHost(host)
+        let name = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]."))
+        let invalid = BeachError("该地址指向手机自身或无效。请使用 iPhone 能访问的服务器地址。")
+        guard !name.isEmpty, !name.contains("%"), !name.utf8.contains(0) else { throw invalid }
+        var ipv4 = in_addr()
+        // inet_aton also handles abbreviated, octal and integer IPv4 literals.
+        if inet_aton(name, &ipv4) == 1 {
+            let address = UInt32(bigEndian: ipv4.s_addr)
+            if address == 0 || address >> 24 == 127 { throw invalid }
+        } else if name.contains(":") {
+            var bytes = [UInt8](repeating: 0, count: 16)
+            guard inet_pton(AF_INET6, name, &bytes) == 1 else { throw invalid }
+            if bytes.prefix(15).allSatisfy({ $0 == 0 }), bytes[15] <= 1 { throw invalid }
+            if bytes.prefix(10).allSatisfy({ $0 == 0 }), bytes[10] == 0xff, bytes[11] == 0xff,
+               bytes[12] == 127 || bytes.suffix(4).allSatisfy({ $0 == 0 }) { throw invalid }
+        }
+    }
+}
+
+enum InboxImportLink {
+    static func parseIncomingURL(_ url: URL) -> String? {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == "beach", parts.host?.lowercased() == "import",
+              parts.user == nil, parts.password == nil, parts.port == nil,
+              parts.path.isEmpty || parts.path == "/" else { return nil }
+        // Shortcuts may append a literal magnet URL with its own &dn= and &tr= parameters.
+        if let query = parts.percentEncodedQuery, let separator = query.firstIndex(of: "="),
+           ["url", "text"].contains(String(query[..<separator])) {
+            let value = query[query.index(after: separator)...]
+            if value.lowercased().hasPrefix("magnet:?"), value.prefix(while: { $0 != "&" }).contains("=") {
+                return extract(String(value))
+            }
+        }
+        for item in parts.queryItems ?? [] where item.name == "url" || item.name == "text" {
+            if let text = item.value, let link = extract(text) { return link }
+        }
+        return nil
+    }
+
+    static func containsSupportedLink(_ text: String) -> Bool { link(in: text) != nil }
+
+    static func link(in text: String) -> String? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.lowercased().hasPrefix("beach://"), let url = URL(string: value) {
+            return parseIncomingURL(url)
+        }
+        return extract(value)
+    }
+
+    private static func extract(_ text: String) -> String? {
+        // An ED2K file can have extra fields before |/ and a separate sources list after it.
+        let pattern = #"(?i)magnet:\?[^\s<>"'，。；、【】「」]+|ed2k://\|file\|[^|\r\n]+\|(?!0+\|)[0-9]{1,19}\|[a-f0-9]{32}\|"#
+            + #"(?:(?!/\|)[^|\s]+\|)*+/(?:\|sources,[^|\s]+\|/)?(?=$|[\s<>"'，。；、【】「」.,;:!?)}\]）])"#
+        guard let range = text.range(of: pattern, options: .regularExpression) else { return nil }
+        var link = String(text[range])
+        while let last = link.last, ".,;:!?)]}）".contains(last) { link.removeLast() }
+        return link
+    }
+}
+
+struct InboxArtwork: Codable, Sendable {
+    let poster: String?
+    let fanart: String?
+    let stills: [String]
+}
+
+struct InboxMetadata: Codable, Sendable {
+    let title: String?
+    let originalTitle: String?
+    let code: String?
+    let summary: String?
+    let releaseDate: String?
+    let year: String?
+    let runtimeSeconds: Int?
+    let rating: Double?
+    let studio: String?
+    let series: String?
+    let actors: [String]
+    let tags: [String]
+    let artwork: InboxArtwork?
+
+    enum CodingKeys: String, CodingKey {
+        case title, code, summary, year, rating, studio, series, actors, tags, artwork
+        case originalTitle = "original_title", releaseDate = "release_date", runtimeSeconds = "runtime_seconds"
+    }
+
+    private enum NFOKeys: String, CodingKey { case originaltitle }
+
+    init(from decoder: Decoder) throws {
+        // Before scraping, the service only sends the artwork object.
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        title = try fields.decodeIfPresent(String.self, forKey: .title)
+        originalTitle = try fields.decodeIfPresent(String.self, forKey: .originalTitle)
+            ?? decoder.container(keyedBy: NFOKeys.self).decodeIfPresent(String.self, forKey: .originaltitle)
+        code = try fields.decodeIfPresent(String.self, forKey: .code)
+        summary = try fields.decodeIfPresent(String.self, forKey: .summary)
+        releaseDate = try fields.decodeIfPresent(String.self, forKey: .releaseDate)
+        if let number = try? fields.decode(Int.self, forKey: .year) { year = String(number) }
+        else { year = try fields.decodeIfPresent(String.self, forKey: .year) }
+        runtimeSeconds = try fields.decodeIfPresent(Int.self, forKey: .runtimeSeconds)
+        rating = try fields.decodeIfPresent(Double.self, forKey: .rating)
+        studio = try fields.decodeIfPresent(String.self, forKey: .studio)
+        series = try fields.decodeIfPresent(String.self, forKey: .series)
+        actors = try fields.decodeIfPresent([String].self, forKey: .actors) ?? []
+        tags = try fields.decodeIfPresent([String].self, forKey: .tags) ?? []
+        artwork = try fields.decodeIfPresent(InboxArtwork.self, forKey: .artwork)
+    }
+}
+
+struct InboxStream: Codable, Sendable {
+    let url: URL
+    let headers: [String: String]
+    let filename: String
+    let size: Int64
+
+    var userAgent: String {
+        headers.first { $0.key.lowercased() == "user-agent" }?.value ?? InboxClient.playbackUserAgent
+    }
+
+    func validate() throws {
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              let host = URLComponents(url: url, resolvingAgainstBaseURL: false)?.host, !host.isEmpty,
+              url.user == nil, url.password == nil, url.fragment == nil,
+              (1...65535).contains(url.port ?? 80), InboxClient.validUserAgent(userAgent) else {
+            throw BeachError("服务器返回的播放地址或请求头无效。")
+        }
+        try InboxConfig.checkHost(host)
+    }
+}
+
+struct InboxTask: Identifiable, Codable, Sendable {
+    let id: String
+    let linkKind: String
+    let displayName: String
+    let status: String
+    let scrapeStatus: String
+    let offlineProgress: Double
+    let videoFilename: String
+    let videoSize: Int64
+    let errorMessage: String
+    let scrapeError: String
+    let createdAt: Double
+    let updatedAt: Double
+    let playable: Bool
+    let canPromote: Bool
+    let canDelete: Bool
+    let metadata: InboxMetadata
+    var stream: InboxStream?
+
+    enum CodingKeys: String, CodingKey {
+        case id, status, playable, metadata, stream
+        case linkKind = "link_kind", displayName = "display_name", scrapeStatus = "scrape_status"
+        case offlineProgress = "offline_progress", videoFilename = "video_filename", videoSize = "video_size"
+        case errorMessage = "error_message", scrapeError = "scrape_error"
+        case createdAt = "created_at", updatedAt = "updated_at", canPromote = "can_promote", canDelete = "can_delete"
+    }
+
+    var title: String {
+        let name = metadata.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? displayName : name
+    }
+
+    var importing: Bool { ["queued", "offlining", "generating_strm"].contains(status) }
+    var promotionFailed: Bool { status == "promoting" && !errorMessage.isEmpty }
+    var needsRefresh: Bool {
+        if status == "promoting" { return !promotionFailed }
+        return importing || scrapeStatus == "scraping"
+    }
+}
+
+struct InboxTaskList: Codable, Sendable {
+    let items: [InboxTask]
+    let total: Int
+}
+
+struct InboxHealth: Codable, Sendable {
+    let ok: Bool
+    let service: String
+    let version: String
+}
+
+struct InboxErrorResponse: Codable, Sendable {
+    let error: String
+}
+
+protocol InboxTransport: Sendable {
+    func data(for request: URLRequest, delegate: URLSessionTaskDelegate?) async throws -> (Data, URLResponse)
+}
+
+extension URLSession: InboxTransport {}
+
+private final class InboxNoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+final class InboxClient: Sendable {
+    static let playbackUserAgent = "Beach-iOS/1.1"
+    private static let noRedirects = InboxNoRedirects()
+    private static let shared: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        return URLSession(configuration: config, delegate: noRedirects, delegateQueue: nil)
+    }()
+
+    let id = UUID()
+    private let config: InboxConfig
+    private let session: InboxTransport
+
+    init(config: InboxConfig, session: InboxTransport? = nil) {
+        self.config = config
+        self.session = session ?? Self.shared
+    }
+
+    func health() async throws -> InboxHealth {
+        try await json("/v1/health", authenticated: false)
+    }
+
+    func importLink(_ text: String, waitSeconds: Int = 12, resolveStream: Bool = true) async throws -> InboxTask {
+        guard let link = InboxImportLink.link(in: text) else {
+            throw BeachError("未找到磁力链接或 ed2k 链接。")
+        }
+        // Share text may contain unrelated private data. Send only the extracted link.
+        let body = try JSONSerialization.data(withJSONObject: [
+            "url": link, "text": "", "wait_seconds": waitSeconds, "resolve_stream": resolveStream
+        ])
+        let task: InboxTask = try await json("/v1/import", method: "POST", body: body,
+                                             userAgent: resolveStream ? Self.playbackUserAgent : nil)
+        try task.stream?.validate()
+        return task
+    }
+
+    func tasks(limit: Int = 50, offset: Int = 0) async throws -> InboxTaskList {
+        try await json("/v1/tasks?limit=\(limit)&offset=\(offset)")
+    }
+
+    func task(id: String) async throws -> InboxTask {
+        try await json(taskPath(id))
+    }
+
+    func stream(id: String, userAgent: String = "Beach-iOS/1.1") async throws -> InboxStream {
+        let stream: InboxStream = try await json(taskPath(id) + "/stream", userAgent: userAgent)
+        try stream.validate()
+        return stream
+    }
+
+    func artworkData(relativePath: String) async throws -> Data {
+        let path = relativePath.hasPrefix("/") ? relativePath : "/" + relativePath
+        let pattern = #"\A/v1/tasks/[a-zA-Z0-9_-]+/art/(poster|fanart|stills/[0-9]{1,3})\z"#
+        guard path.range(of: pattern, options: .regularExpression) != nil else {
+            throw BeachError("临时导入图片路径无效。")
+        }
+        return try await send(path)
+    }
+
+    func promote(id: String) async throws -> InboxTask {
+        try await json(taskPath(id) + "/promote", method: "POST")
+    }
+
+    func rescrape(id: String) async throws -> InboxTask {
+        try await json(taskPath(id) + "/rescrape", method: "POST")
+    }
+
+    func delete(id: String) async throws {
+        struct Receipt: Decodable { let deleted: Bool; let id: String }
+        let receipt: Receipt = try await json(taskPath(id), method: "DELETE")
+        guard receipt.deleted, receipt.id == id else { throw BeachError("服务器未确认删除此任务。") }
+    }
+
+    private func taskPath(_ id: String) throws -> String {
+        guard id.range(of: #"\A[a-zA-Z0-9_-]+\z"#, options: .regularExpression) != nil else {
+            throw BeachError("临时导入任务标识无效。")
+        }
+        return "/v1/tasks/" + id
+    }
+
+    fileprivate static func validUserAgent(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 1024 && value.utf8.allSatisfy { (32...126).contains($0) }
+    }
+
+    private func json<T: Decodable>(_ path: String, method: String = "GET", body: Data? = nil,
+                                    userAgent: String? = nil, authenticated: Bool = true) async throws -> T {
+        let data = try await send(path, method: method, body: body, userAgent: userAgent, authenticated: authenticated)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func send(_ path: String, method: String = "GET", body: Data? = nil,
+                      userAgent: String? = nil, authenticated: Bool = true) async throws -> Data {
+        guard let url = URL(string: config.address + path) else { throw BeachError("服务地址格式不正确。") }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
+        request.httpMethod = method
+        request.httpShouldHandleCookies = false
+        if authenticated { request.setValue("Bearer " + config.token, forHTTPHeaderField: "Authorization") }
+        if let userAgent {
+            guard Self.validUserAgent(userAgent) else { throw BeachError("播放请求头无效。") }
+            request.setValue(userAgent, forHTTPHeaderField: "X-Playback-User-Agent")
+        }
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, response) = try await session.data(for: request, delegate: Self.noRedirects)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            let message = try? JSONDecoder().decode(InboxErrorResponse.self, from: data).error
+            if let message, !message.isEmpty, !message.contains(config.token), !message.contains("://") {
+                throw BeachError(message, status: status)
+            }
+            throw BeachError("临时导入服务返回 HTTP \(status)。", status: status)
+        }
+        return data
+    }
+}

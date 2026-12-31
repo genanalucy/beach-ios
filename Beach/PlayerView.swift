@@ -78,6 +78,7 @@ struct PlayerView: View {
     @State private var viewingMarks: [ViewingMark] = []
     @State private var showingMarks = false
     @State private var previousIdle = false
+    @State private var playerToken = UUID()
     @State private var haptic = 0
     @State private var panel: PlayerPanel?
     @State private var subtitles = SubtitleSession(
@@ -590,6 +591,7 @@ struct PlayerView: View {
     private var playbackLifecycle: some View {
         subtitledPlayer
         .onAppear {
+            session.registerActivePlayer(playerToken)
             previousIdle = UIApplication.shared.isIdleTimerDisabled
             UIApplication.shared.isIdleTimerDisabled = true
         }
@@ -622,6 +624,7 @@ struct PlayerView: View {
             stream = nil
             playback.stop()
             onStop(playback.position)
+            session.unregisterActivePlayer(playerToken)
         }
         .task {
             if embyRoute != nil {

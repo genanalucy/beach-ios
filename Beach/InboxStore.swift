@@ -1,0 +1,98 @@
+import Foundation
+import Observation
+import Security
+
+private enum InboxStore {
+    static let addressKey = "beach.inbox.url"
+    private static let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: Bundle.main.bundleIdentifier ?? "Beach",
+        kSecAttrAccount as String: "beach-inbox-v1"
+    ]
+
+    private struct Credential: Codable {
+        let address: String
+        let token: String
+    }
+
+    static func read(address: String) throws -> InboxConfig? {
+        guard !address.isEmpty else { return nil }
+        var attributes = query
+        attributes[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(attributes as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data else {
+            throw BeachError("无法读取临时导入口令，请解锁 iPhone 再试。")
+        }
+        // A replaced or restored defaults file must never redirect a saved credential.
+        let credential = try JSONDecoder().decode(Credential.self, from: data)
+        guard address == credential.address else { return nil }
+        return try InboxConfig(address: address, token: credential.token)
+    }
+
+    static func save(_ config: InboxConfig?) throws {
+        guard let config else {
+            let status = SecItemDelete(query as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw BeachError("无法删除临时导入口令。")
+            }
+            UserDefaults.standard.removeObject(forKey: addressKey)
+            return
+        }
+        let credential = Credential(address: config.address, token: config.token)
+        let values: [String: Any] = [
+            kSecValueData as String: try JSONEncoder().encode(credential),
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        var status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(query.merging(values) { _, new in new } as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw BeachError("无法将临时导入口令存入钥匙串。") }
+        UserDefaults.standard.set(config.address, forKey: addressKey)
+    }
+}
+
+@Observable @MainActor
+final class InboxCoordinator {
+    private(set) var address = UserDefaults.standard.string(forKey: InboxStore.addressKey) ?? ""
+    private(set) var client: InboxClient?
+    private(set) var loadError: String?
+    var showingInbox = false
+    var pendingImportText: String?
+    private(set) var importID = UUID()
+
+    init() { reloadIfNeeded() }
+
+    func reloadIfNeeded() {
+        guard client == nil else { return }
+        do {
+            if let config = try InboxStore.read(address: address) {
+                client = InboxClient(config: config)
+            }
+            loadError = nil
+        } catch { loadError = readableError(error) }
+    }
+
+    func configuration(address: String, token: String) throws -> InboxConfig {
+        if token.isEmpty, let stored = try InboxStore.read(address: InboxConfig.normalizedAddress(address)) {
+            return stored
+        }
+        return try InboxConfig(address: address, token: token)
+    }
+
+    func save(_ config: InboxConfig?) throws {
+        try InboxStore.save(config)
+        address = config?.address ?? ""
+        client = config.map { InboxClient(config: $0) }
+        loadError = nil
+    }
+
+    func open(_ url: URL) {
+        guard let text = InboxImportLink.parseIncomingURL(url) else { return }
+        pendingImportText = text
+        importID = UUID()
+        showingInbox = true
+    }
+}

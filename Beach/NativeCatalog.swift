@@ -41,6 +41,11 @@ private struct AccountCatalog: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink { InboxView() } label: {
+                        Label("磁力 / 临时导入", systemImage: "tray.and.arrow.down")
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
                     Button("编辑首页", systemImage: "slider.horizontal.3") { editing = true }
                 }
                 ToolbarItem(placement: .topBarTrailing) {

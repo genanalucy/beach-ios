@@ -92,6 +92,7 @@ private struct NowPlaying: View {
     @State private var choose = false
     @State private var activeSource: BeachSource?
     @State private var checkIn: Task<Void, Never>?
+    @State private var playerToken = UUID()
 
     init(session: BeachSession, film: Film) {
         self.session = session
@@ -172,6 +173,8 @@ private struct NowPlaying: View {
                 await store.finishViewing(id)
             }
         }
+        .onAppear { session.registerActivePlayer(playerToken) }
+        .onDisappear { session.unregisterActivePlayer(playerToken) }
         .onChange(of: choose) { _, presented in
             if !presented { orientation.recheck() }
         }

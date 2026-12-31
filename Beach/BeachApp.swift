@@ -29,8 +29,10 @@ extension Color {
     static let sea = Color(red: 0.33, green: 0.88, blue: 0.69)
 }
 
+@MainActor
 private struct RootView: View {
     @AppStorage("beach.connection.revision") private var connectionRevision = ""
+    @State private var inbox = InboxCoordinator()
     @State private var session: BeachSession?
     @State private var switching = false
     @State private var initialized = false
@@ -57,6 +59,13 @@ private struct RootView: View {
                 ProgressView().onAppear(perform: load)
             }
         }
+        .sheet(isPresented: $inbox.showingInbox, onDismiss: { inbox.pendingImportText = nil }) {
+            NavigationStack { InboxView(isSheet: true) }
+                .id(inbox.importID)
+                .environment(session)
+        }
+        .environment(inbox)
+        .onOpenURL { inbox.open($0) }
         .onChange(of: connectionRevision) { _, _ in load() }
     }
 
