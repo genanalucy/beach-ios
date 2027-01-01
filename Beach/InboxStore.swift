@@ -61,6 +61,7 @@ final class InboxCoordinator {
     private(set) var loadError: String?
     var showingInbox = false
     var pendingImportText: String?
+    var pendingPlayTaskID: String?
     private(set) var importID = UUID()
     private(set) var playing: InboxPlaybackRequest?
     private(set) var playerID = UUID()
@@ -90,6 +91,7 @@ final class InboxCoordinator {
         try InboxStore.save(config)
         loadError = nil
         if let config, client?.uses(config) == true { return }
+        if client != nil { pendingPlayTaskID = nil }
         autoJumpedEmbyIDs.removeAll()
         closePlayback()
         address = config?.address ?? ""
@@ -97,9 +99,16 @@ final class InboxCoordinator {
     }
 
     func open(_ url: URL) {
-        guard let text = InboxImportLink.parseIncomingURL(url) else { return }
+        guard let action = InboxImportLink.parseIncomingAction(url) else { return }
         playbackRequest = nil
-        pendingImportText = text
+        switch action {
+        case .importText(let text):
+            pendingPlayTaskID = nil
+            pendingImportText = text
+        case .playTask(let id):
+            pendingImportText = nil
+            pendingPlayTaskID = id
+        }
         importID = UUID()
         showingInbox = true
     }
@@ -109,8 +118,9 @@ final class InboxCoordinator {
         playing = nil
     }
 
-    func play(_ request: InboxPlaybackRequest, session: BeachSession?) async {
-        guard let session, !session.erased, !Task.isCancelled, client === request.item.client else { return }
+    func play(_ request: InboxPlaybackRequest, session: BeachSession?, shouldContinue: () -> Bool = { true }) async {
+        guard let session, !session.erased, !Task.isCancelled, client === request.item.client,
+              shouldContinue() else { return }
         let previous = session.playerID
         playbackRequest = request.id
         defer { if playbackRequest == request.id { playbackRequest = nil } }
@@ -118,7 +128,8 @@ final class InboxCoordinator {
         session.playerMode = .fullScreen
         await session.stopActivePlayback()
         guard playbackRequest == request.id, client === request.item.client, !request.item.deleted,
-              !Task.isCancelled, !session.erased, session.playing == nil, session.playerID == previous else { return }
+              !Task.isCancelled, !session.erased, session.playing == nil, session.playerID == previous,
+              shouldContinue() else { return }
         playerID = request.id
         session.closeInboxPlayer = { [weak self, id = request.id] in
             if self?.playing?.id == id { self?.playing = nil }

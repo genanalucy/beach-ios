@@ -34,6 +34,9 @@ struct Library: View {
         .onChange(of: inbox.pendingImportText, initial: true) { _, text in
             if text != nil { openLinks() }
         }
+        .onChange(of: inbox.pendingPlayTaskID, initial: true) { _, id in
+            if id != nil { openLinks() }
+        }
         .accessibilityHidden((session.playing != nil || inbox.playing != nil) && session.playerMode == .fullScreen)
         .overlay {
             if let film = session.playing {

@@ -1057,7 +1057,7 @@ struct PlayerView: View {
     }
 
     private func inboxActions(_ item: InboxItem) -> some View {
-        InboxTaskActions(item: item, beforeDelete: {
+        InboxTaskActions(item: item, compact: true, beforeDelete: {
             playback.stop()
             stoppedForDeletion = true
             updateIdleTimer()
@@ -1067,7 +1067,7 @@ struct PlayerView: View {
         .tint(.white)
         .lineLimit(1)
         .minimumScaleFactor(0.75)
-        .frame(minHeight: 44)
+        .frame(minHeight: 28)
     }
 
     private func networkInTopBar(wide: Bool, width: CGFloat) -> Bool {

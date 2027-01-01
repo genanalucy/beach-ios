@@ -102,6 +102,8 @@ struct InboxView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var text = ""
     @State private var submission: String?
+    @State private var incomingPlayTaskID: String?
+    @State private var playLinkID: UUID?
     @State private var pendingPlayID: String?
     @State private var quickPlay: InboxTask?
     @State private var localPlayback: InboxPlaybackRequest?
@@ -190,6 +192,8 @@ struct InboxView: View {
             .onChange(of: inbox.playing?.id) { _, id in
                 if id == nil, path.isEmpty { refreshNonce &+= 1 }
             }
+            .onChange(of: inbox.playerID) { _, _ in cancelAutoplay() }
+            .onChange(of: session?.playerID) { _, _ in cancelAutoplay() }
             .task(id: opening?.id) { [opening] in
                 if let opening { await resolveDetail(opening) }
             }
@@ -243,14 +247,14 @@ struct InboxView: View {
             importError = nil
             result = nil
             progress = nil
-            pendingPlayID = nil
+            cancelAutoplay()
             quickPlay = nil
             submission = nil
             text = ""
         }
         .onChange(of: listQuery) { _, _ in resetHistory() }
-        .task(id: inbox.importID) { acceptImport() }
-        .task(id: historyClientID) { acceptImport() }
+        .task(id: inbox.importID) { acceptIncomingAction() }
+        .task(id: historyClientID) { acceptIncomingAction() }
         .task(id: ListRequest(client: historyClientID, options: listQuery, nonce: refreshNonce)) {
             if !listQuery.query.isEmpty {
                 do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
@@ -259,6 +263,11 @@ struct InboxView: View {
         }
         .task(id: submission) {
             if let submission { await importLink(submission) }
+        }
+        .task(id: incomingPlayTaskID == nil ? nil : playLinkID) { [incomingPlayTaskID, playLinkID] in
+            if let incomingPlayTaskID, let playLinkID, let client = inbox.client {
+                await playIncomingTask(id: incomingPlayTaskID, linkID: playLinkID, client: client)
+            }
         }
         .task(id: quickPlay?.id) {
             if let quickPlay, let client = inbox.client { await playNow(quickPlay, client: client) }
@@ -276,7 +285,7 @@ struct InboxView: View {
         }
         .onDisappear {
             opening = nil
-            pendingPlayID = nil
+            cancelAutoplay()
             submission = nil
             quickPlay = nil
         }
@@ -308,7 +317,11 @@ struct InboxView: View {
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button("选择") { select() }.disabled(items.isEmpty || busy)
-                Button("链接服务设置", systemImage: "gearshape") { opening = nil; settings = true }.disabled(busy)
+                Button("链接服务设置", systemImage: "gearshape") {
+                    opening = nil
+                    cancelAutoplay()
+                    settings = true
+                }.disabled(busy)
             }
         }
     }
@@ -318,6 +331,7 @@ struct InboxView: View {
             Image(systemName: "link").font(.title).foregroundStyle(Color.beachAccent)
             if let error = inbox.loadError { Text(error).font(.footnote).foregroundStyle(.secondary) }
             if inbox.pendingImportText != nil { Text("有一条链接待导入").font(.subheadline) }
+            if inbox.pendingPlayTaskID != nil { Text("有一项任务待播放").font(.subheadline) }
             Button("配置链接服务") { settings = true }
                 .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
         }
@@ -348,8 +362,8 @@ struct InboxView: View {
             .font(.subheadline).padding(.leading, 15).padding(.trailing, 6).padding(.vertical, 6)
             .background(.primary.opacity(0.06), in: Capsule())
             if let importError { Text(importError).font(.footnote).foregroundStyle(.red) }
-            if pendingPlayID != nil {
-                Button("取消自动播放", systemImage: "xmark.circle") { pendingPlayID = nil }
+            if pendingPlayID != nil || incomingPlayTaskID != nil {
+                Button("取消自动播放", systemImage: "xmark.circle", action: cancelAutoplay)
                     .font(.footnote).buttonStyle(.borderless)
             }
         }
@@ -401,7 +415,7 @@ struct InboxView: View {
 
     private func openDetail(_ task: InboxTask, client: InboxClient) {
         guard !busy, path.isEmpty, opening?.task.id != task.id else { return }
-        pendingPlayID = nil
+        cancelAutoplay()
         guard task.isInLibrary, session?.client.emby != nil else {
             opening = nil
             path.append(.task(task.id))
@@ -499,7 +513,7 @@ struct InboxView: View {
     private func select(_ id: String? = nil) {
         opening = nil
         editing = false
-        pendingPlayID = nil
+        cancelAutoplay()
         result = nil
         selectedIDs = Set([id].compactMap { $0 })
         selecting = true
@@ -516,7 +530,7 @@ struct InboxView: View {
         opening = nil
         loadID = UUID()
         loading = false
-        pendingPlayID = nil
+        cancelAutoplay()
         result = nil
         progress = "正在处理 0/\(batch.ids.count)…"
         Task {
@@ -543,9 +557,15 @@ struct InboxView: View {
             endSelection()
             progress = nil
             result = batch.summary(completed: completed)
-            acceptImport()
+            acceptIncomingAction()
             await refresh()
         }
+    }
+
+    private func acceptIncomingAction() {
+        guard !Task.isCancelled, session?.erased != true else { return }
+        acceptImport()
+        acceptPlayTask()
     }
 
     private func acceptImport() {
@@ -559,14 +579,83 @@ struct InboxView: View {
         submit()
     }
 
+    private func cancelAutoplay() {
+        incomingPlayTaskID = nil
+        playLinkID = nil
+        pendingPlayID = nil
+    }
+
+    private func acceptPlayTask() {
+        guard let taskID = inbox.pendingPlayTaskID, let client = inbox.client,
+              client.id == historyClientID, progress == nil else { return }
+        inbox.pendingPlayTaskID = nil
+        settings = false
+        editing = false
+        opening = nil
+        endSelection()
+        submission = nil
+        quickPlay = nil
+        pendingPlayID = nil
+        importError = nil
+        options = InboxListOptions()
+        // A second shortcut can target the same task while the first one is resolving.
+        playLinkID = inbox.importID
+        incomingPlayTaskID = taskID
+    }
+
+    private func playIncomingTask(id: String, linkID: UUID, client: InboxClient) async {
+        let previous = session?.playerID
+        let previousInbox = inbox.playerID
+        func isCurrent() -> Bool {
+            !Task.isCancelled && inbox.client === client && client.id == historyClientID
+                && inbox.importID == linkID && playLinkID == linkID && incomingPlayTaskID == id
+                && session?.erased != true && session?.playerID == previous && inbox.playerID == previousInbox
+        }
+        defer {
+            if playLinkID == linkID {
+                incomingPlayTaskID = nil
+                if pendingPlayID == nil { playLinkID = nil }
+            }
+        }
+        guard isCurrent() else { return }
+        do {
+            var task = try await client.task(id: id)
+            guard isCurrent() else { return }
+            guard task.id == id else { throw BeachError("返回的任务标识不匹配。") }
+            task.stream = nil
+            if let index = items.firstIndex(where: { $0.id == id }) {
+                items[index] = task
+            } else if task.matches(filter: listQuery.filter, query: listQuery.query) {
+                items.insert(task, at: 0)
+            }
+            if task.isInLibrary {
+                try await inbox.playInEmby(task, client: client, session: session, automatic: false,
+                                           shouldContinue: isCurrent, dismissInbox: dismissInbox)
+            } else if task.playable {
+                try await play(task, stream: nil, client: client, shouldContinue: isCurrent)
+            } else if task.importing {
+                pendingPlayID = id
+            } else if task.status == "failed" {
+                importError = task.errorMessage.isEmpty ? "导入失败，请稍后重试。" : task.errorMessage
+            } else if !task.errorMessage.isEmpty {
+                importError = task.errorMessage
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard isCurrent() else { return }
+            importError = readableError(error)
+        }
+    }
+
     private func submit() {
         opening = nil
+        cancelAutoplay()
         guard InboxImportLink.containsSupportedLink(text) else {
             importError = "没有找到磁力或 ed2k 链接。"
             return
         }
         editing = false
-        pendingPlayID = nil
         importError = nil
         options = InboxListOptions()
         submission = text
@@ -575,19 +664,20 @@ struct InboxView: View {
     private func startPlayback(_ task: InboxTask) {
         guard !busy else { return }
         opening = nil
-        pendingPlayID = nil
+        cancelAutoplay()
         importError = nil
         quickPlay = task
     }
 
     private func playNow(_ task: InboxTask, client: InboxClient) async {
+        guard quickPlay?.id == task.id, !Task.isCancelled else { return }
         defer { if !Task.isCancelled { quickPlay = nil } }
         do {
             if task.isInLibrary {
                 try await inbox.playInEmby(task, client: client, session: session,
                                            shouldContinue: { quickPlay?.id == task.id }, dismissInbox: dismissInbox)
             } else {
-                try await play(task, stream: nil, client: client)
+                try await play(task, stream: nil, client: client, shouldContinue: { quickPlay?.id == task.id })
             }
         } catch is CancellationError {
             return
@@ -602,13 +692,17 @@ struct InboxView: View {
     }
 
     private func autoplayEmby(_ task: InboxTask, client: InboxClient, pendingID: String? = nil) async {
+        let linkID = playLinkID
+        func isCurrent() -> Bool {
+            pendingPlayID == pendingID && playLinkID == linkID && (linkID == nil || inbox.importID == linkID)
+        }
         do {
-            try await inbox.playInEmby(task, client: client, session: session, automatic: true,
-                                       shouldContinue: { pendingPlayID == pendingID }, dismissInbox: dismissInbox)
+            try await inbox.playInEmby(task, client: client, session: session, automatic: linkID == nil,
+                                       shouldContinue: isCurrent, dismissInbox: dismissInbox)
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled, inbox.client === client, pendingPlayID == pendingID else { return }
+            guard !Task.isCancelled, inbox.client === client, isCurrent() else { return }
             importError = readableError(error)
         }
     }
@@ -619,7 +713,7 @@ struct InboxView: View {
         defer { if !Task.isCancelled { submission = nil } }
         do {
             var task = try await client.importLink(value)
-            guard !Task.isCancelled, inbox.client === client else { return }
+            guard !Task.isCancelled, inbox.client === client, submission == value else { return }
             guard session?.playerID == previous else { await refresh(); return }
             let stream = task.stream
             task.stream = nil
@@ -631,7 +725,7 @@ struct InboxView: View {
             if task.isInLibrary {
                 await autoplayEmby(task, client: client)
             } else if task.playable {
-                try await play(task, stream: stream, client: client)
+                try await play(task, stream: stream, client: client, shouldContinue: { submission == value })
             } else if task.importing {
                 pendingPlayID = task.id
             }
@@ -643,24 +737,27 @@ struct InboxView: View {
         }
     }
 
-    private func play(_ task: InboxTask, stream: InboxStream?, client: InboxClient) async throws {
+    private func play(_ task: InboxTask, stream: InboxStream?, client: InboxClient,
+                      shouldContinue: () -> Bool = { true }) async throws {
         let previous = session?.playerID
         let resolved: InboxStream
         if let stream { resolved = stream }
         else { resolved = try await client.stream(id: task.id) }
-        guard !Task.isCancelled, inbox.client === client, session?.playerID == previous else { return }
+        guard !Task.isCancelled, inbox.client === client, session?.playerID == previous, shouldContinue() else { return }
         let request = InboxPlaybackRequest(item: InboxItem(task: task, client: client), stream: resolved)
         if isSheet { localPlayback = request }
-        else { await inbox.play(request, session: session) }
+        else { await inbox.play(request, session: session, shouldContinue: shouldContinue) }
     }
 
     private func pollAutoplay(id: String, client: InboxClient) async {
+        let linkID = playLinkID
         let previous = session?.playerID
         let previousInbox = inbox.playerID
         func stillPending() -> Bool {
-            guard pendingPlayID == id, inbox.client === client else { return false }
+            guard pendingPlayID == id, inbox.client === client, playLinkID == linkID,
+                  linkID == nil || inbox.importID == linkID else { return false }
             guard session?.playerID == previous, inbox.playerID == previousInbox else {
-                pendingPlayID = nil
+                cancelAutoplay()
                 return false
             }
             return !Task.isCancelled
@@ -671,15 +768,18 @@ struct InboxView: View {
             do {
                 let task = try await client.task(id: id)
                 guard stillPending() else { return }
+                guard task.id == id else { throw BeachError("返回的任务标识不匹配。") }
                 replace(task)
                 if task.isInLibrary {
                     await autoplayEmby(task, client: client, pendingID: id)
                 } else if task.playable {
                     let stream = try await client.stream(id: id)
                     guard stillPending() else { return }
-                    try await play(task, stream: stream, client: client)
+                    try await play(task, stream: stream, client: client, shouldContinue: stillPending)
                 } else if task.importing {
                     continue
+                } else if task.status == "failed" {
+                    importError = task.errorMessage.isEmpty ? "导入失败，请稍后重试。" : task.errorMessage
                 } else if !task.errorMessage.isEmpty {
                     importError = task.errorMessage
                 }
@@ -687,8 +787,8 @@ struct InboxView: View {
                 guard stillPending() else { return }
                 importError = readableError(error)
             }
-            guard !Task.isCancelled, pendingPlayID == id, inbox.client === client else { return }
-            pendingPlayID = nil
+            guard !Task.isCancelled, pendingPlayID == id, inbox.client === client, playLinkID == linkID else { return }
+            cancelAutoplay()
             // Clearing pendingPlayID cancels this task. Let the list own the refresh.
             refreshNonce &+= 1
         }
@@ -1084,6 +1184,7 @@ private struct InboxCode: View {
 
 struct InboxStatus: View {
     let task: InboxTask
+    var compact = false
 
     private var color: Color {
         if task.isInEmby { return .beachAccent }
@@ -1094,8 +1195,11 @@ struct InboxStatus: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(task.statusLabel).font(.caption.weight(.medium)).foregroundStyle(color)
-                .padding(.vertical, 3).padding(.horizontal, 8).background(color.opacity(0.12), in: Capsule())
+            Text(task.statusLabel)
+                .font(compact ? .caption2.weight(.medium) : .caption.weight(.medium))
+                .foregroundStyle(color)
+                .padding(.vertical, compact ? 2 : 3).padding(.horizontal, compact ? 6 : 8)
+                .background(color.opacity(0.12), in: Capsule())
             if !task.isInEmby && task.status == "offlining" {
                 ProgressView(value: task.offlineProgress, total: 100).tint(color)
             }
@@ -1161,6 +1265,7 @@ final class InboxItem {
 @MainActor
 struct InboxTaskActions: View {
     let item: InboxItem
+    var compact = false
     var beforeDelete: () -> Void = {}
     let onDeleted: () -> Void
     @State private var promoting = false
@@ -1170,18 +1275,19 @@ struct InboxTaskActions: View {
     private var canPromote: Bool { InboxTaskAction.promote.allows(item.task) || item.task.promotionFailed }
 
     var body: some View {
-        HStack(spacing: 14) {
-            if item.busy { ProgressView().controlSize(.small) }
+        HStack(spacing: compact ? 8 : 14) {
+            if item.busy { ProgressView().controlSize(compact ? .mini : .small) }
             if canPromote {
                 Button(promotionLabel) { promoting = true }
             } else if !item.task.isInEmby && ["promoting", "promoted"].contains(item.task.status) {
-                InboxStatus(task: item.task)
+                InboxStatus(task: item.task, compact: compact)
             }
             if InboxTaskAction.delete.allows(item.task) {
                 Button("删除", role: .destructive) { deleting = true }.tint(.red)
             }
         }
-        .font(.subheadline.weight(.medium))
+        .font(compact ? .caption.weight(.medium) : .subheadline.weight(.medium))
+        .controlSize(compact ? .mini : .regular)
         .disabled(item.busy || item.deleted)
         .alert("\(promotionLabel)？", isPresented: $promoting) {
             Button(promotionLabel) {

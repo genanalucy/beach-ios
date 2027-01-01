@@ -60,22 +60,39 @@ struct InboxConfig: Sendable, Equatable {
     }
 }
 
+enum InboxIncomingAction: Equatable, Sendable {
+    case importText(String)
+    case playTask(String)
+}
+
 enum InboxImportLink {
     static func parseIncomingURL(_ url: URL) -> String? {
+        guard case let .importText(link) = parseIncomingAction(url) else { return nil }
+        return link
+    }
+
+    static func parseIncomingAction(_ url: URL) -> InboxIncomingAction? {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              parts.scheme?.lowercased() == "beach", parts.host?.lowercased() == "import",
+              parts.scheme?.lowercased() == "beach", let host = parts.host?.lowercased(),
               parts.user == nil, parts.password == nil, parts.port == nil,
               parts.path.isEmpty || parts.path == "/" else { return nil }
+        if host == "play" {
+            let ids = parts.queryItems?.filter { $0.name == "id" } ?? []
+            guard ids.count == 1, let id = ids[0].value,
+                  id.range(of: #"\A[A-Za-z0-9_-]{1,64}\z"#, options: .regularExpression) != nil else { return nil }
+            return .playTask(id)
+        }
+        guard host == "import" else { return nil }
         // Shortcuts may append a literal magnet URL with its own &dn= and &tr= parameters.
         if let query = parts.percentEncodedQuery, let separator = query.firstIndex(of: "="),
            ["url", "text"].contains(String(query[..<separator])) {
             let value = query[query.index(after: separator)...]
             if value.lowercased().hasPrefix("magnet:?"), value.prefix(while: { $0 != "&" }).contains("=") {
-                return extract(String(value))
+                return extract(String(value)).map(InboxIncomingAction.importText)
             }
         }
         for item in parts.queryItems ?? [] where item.name == "url" || item.name == "text" {
-            if let text = item.value, let link = extract(text) { return link }
+            if let text = item.value, let link = extract(text) { return .importText(link) }
         }
         return nil
     }

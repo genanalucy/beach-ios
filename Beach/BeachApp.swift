@@ -65,7 +65,10 @@ private struct RootView: View {
             set: { inbox.showingInbox = $0 }
         ), onDismiss: {
             inboxPath.removeAll()
-            if session == nil { inbox.pendingImportText = nil }
+            if session == nil {
+                inbox.pendingImportText = nil
+                inbox.pendingPlayTaskID = nil
+            }
         }) {
             NavigationStack(path: $inboxPath) { InboxView(path: $inboxPath, isSheet: true) }
                 .id(inbox.importID)
@@ -81,6 +84,7 @@ private struct RootView: View {
         guard !switching else { return }
         guard let previous = session else { openCurrentAccount(); return }
         switching = true
+        inbox.pendingPlayTaskID = nil
         inbox.closePlayback()
         previous.retire()
         session = nil
