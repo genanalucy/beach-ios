@@ -66,7 +66,7 @@ final class InboxCoordinator {
     private(set) var playing: InboxPlaybackRequest?
     private(set) var playerID = UUID()
     private var playbackRequest: UUID?
-    private var autoJumpedEmbyIDs: Set<String> = []
+    private var autoplay = InboxAutoplay()
 
     init() { reloadIfNeeded() }
 
@@ -92,7 +92,7 @@ final class InboxCoordinator {
         loadError = nil
         if let config, client?.uses(config) == true { return }
         if client != nil { pendingPlayTaskID = nil }
-        autoJumpedEmbyIDs.removeAll()
+        autoplay = InboxAutoplay()
         closePlayback()
         address = config?.address ?? ""
         client = config.map { InboxClient(config: $0) }
@@ -126,10 +126,11 @@ final class InboxCoordinator {
         defer { if playbackRequest == request.id { playbackRequest = nil } }
         playing = nil
         session.playerMode = .fullScreen
-        await session.stopActivePlayback()
+        let ready = await session.stopActivePlayback()
         guard playbackRequest == request.id, client === request.item.client, !request.item.deleted,
               !Task.isCancelled, !session.erased, session.playing == nil, session.playerID == previous,
               shouldContinue() else { return }
+        guard ready else { session.notice = BeachSession.handoffFailure; return }
         playerID = request.id
         session.closeInboxPlayer = { [weak self, id = request.id] in
             if self?.playing?.id == id { self?.playing = nil }
@@ -150,7 +151,14 @@ final class InboxCoordinator {
     func playInEmby(_ task: InboxTask, client: InboxClient, session: BeachSession?, automatic: Bool = false,
                     shouldContinue: () -> Bool = { true }, dismissInbox: () -> Void) async throws {
         guard self.client === client, !Task.isCancelled, shouldContinue() else { throw CancellationError() }
-        if automatic && !autoJumpedEmbyIDs.insert(task.id).inserted { return }
+        try await autoplay.perform(taskID: automatic ? task.id : nil) {
+            try await handoffToEmby(task, client: client, session: session,
+                                    shouldContinue: shouldContinue, dismissInbox: dismissInbox)
+        }
+    }
+
+    private func handoffToEmby(_ task: InboxTask, client: InboxClient, session: BeachSession?,
+                               shouldContinue: () -> Bool, dismissInbox: () -> Void) async throws {
         let request = UUID()
         playbackRequest = request
         defer { if playbackRequest == request { playbackRequest = nil } }
@@ -166,11 +174,12 @@ final class InboxCoordinator {
             throw BeachError("当前 Emby 库未找到对应影片（\(code)），请在扫描完成后重试。")
         }
         playing = nil
-        await session.stopActivePlayback()
+        let ready = await session.stopActivePlayback()
         guard playbackRequest == request, self.client === client, !session.erased, !Task.isCancelled,
               session.playerID == previous, session.playing == nil, shouldContinue() else {
             throw CancellationError()
         }
+        guard ready else { throw BeachError(BeachSession.handoffFailure) }
         dismissInbox()
         session.playing = match
     }

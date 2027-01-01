@@ -8,6 +8,124 @@ func readableError(_ error: Error) -> String {
     return "连接失败，请核对地址、局域网权限和服务状态。"
 }
 
+// The signed-out Inbox sheet also needs to wait for its previous PlayerView.
+@MainActor @Observable
+final class PlayerTeardown {
+    private struct Waiter {
+        let ignoring: UUID?
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    @ObservationIgnored private var active: Set<UUID> = []
+    @ObservationIgnored private var previewStops: [UUID: @MainActor () -> Void] = [:]
+    private var waiters: [UUID: Waiter] = [:]
+    var waiting: Bool { !waiters.isEmpty }
+
+    func register(_ token: UUID, stopPreview: (@MainActor () -> Void)? = nil) {
+        active.insert(token)
+        previewStops[token] = stopPreview
+    }
+
+    private func ready(ignoring token: UUID?) -> Bool {
+        !active.contains { $0 != token }
+    }
+
+    func unregister(_ token: UUID) {
+        previewStops[token] = nil
+        active.remove(token)
+        for (id, waiter) in waiters where ready(ignoring: waiter.ignoring) {
+            waiters.removeValue(forKey: id)?.continuation.resume(returning: true)
+        }
+    }
+
+    private func cancel(_ id: UUID) {
+        waiters.removeValue(forKey: id)?.continuation.resume(returning: false)
+    }
+
+    func wait(timeout: Duration?, ignoring token: UUID? = nil) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        // A grid behind the player can stay mounted. Its decoder owns its
+        // token until the stop callback, even if this request times out.
+        let stops = previewStops.values
+        previewStops.removeAll()
+        stops.forEach { $0() }
+        if ready(ignoring: token) { return !Task.isCancelled }
+        let id = UUID()
+        let timer = timeout.map { limit in
+            Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: limit) } catch { return }
+                guard let self, waiters[id] != nil else { return }
+                DiagnosticLog.shared.record(.error, module: .player,
+                    message: "teardown timeout owners=\(active.count)")
+                cancel(id)
+            }
+        }
+        defer { timer?.cancel() }
+        let finished = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if ready(ignoring: token) || Task.isCancelled {
+                    continuation.resume(returning: !Task.isCancelled)
+                } else {
+                    waiters[id] = Waiter(ignoring: token, continuation: continuation)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancel(id) }
+        }
+        return finished && !Task.isCancelled && ready(ignoring: token)
+    }
+}
+
+@MainActor
+enum PlaybackRetry {
+    case library(() -> Void)
+    case inbox(InboxPlaybackAttempt)
+
+    func perform(position: Double, pendingSeek: Double?, ended: Bool, stop: () -> Void) {
+        switch self {
+        case .library(let retry):
+            stop()
+            retry()
+        case .inbox(let attempt):
+            // Unmount now. onDisappear starts shutdown while the retry timer runs.
+            attempt.resumePosition = ended ? 0 : pendingSeek ?? position
+            attempt.retry()
+        }
+    }
+}
+
+@MainActor @Observable
+final class InboxPlaybackAttempt {
+    let localTeardown = PlayerTeardown()
+    private(set) var id = 0
+    private(set) var readyToPlay = false
+    private(set) var loadingError: String?
+    var resumePosition: Double?
+
+    func retry() {
+        readyToPlay = false
+        loadingError = nil
+        id += 1
+    }
+
+    func start(teardown: PlayerTeardown, timeout: Duration = BeachSession.handoffTimeout,
+               prepare: () async throws -> Bool) async {
+        guard !readyToPlay else { return }
+        let attempt = id
+        do {
+            if attempt > 0 {
+                let stopped = await teardown.wait(timeout: timeout)
+                guard !Task.isCancelled, attempt == id else { return }
+                guard stopped else { throw BeachError(BeachSession.handoffFailure) }
+            }
+            guard try await prepare(), !Task.isCancelled, attempt == id else { return }
+            readyToPlay = true
+        } catch {
+            if !Task.isCancelled, attempt == id { loadingError = readableError(error) }
+        }
+    }
+}
+
 @MainActor @Observable
 final class BeachSession {
     let id = UUID()
@@ -29,10 +147,10 @@ final class BeachSession {
     var playerMode = PlayerMode.fullScreen
     private(set) var playerID = UUID()
     var playingSourceID: String?
-    private var activePlayerTokens: Set<UUID> = []
-    @ObservationIgnored private var previewStops: [UUID: @MainActor () -> Void] = [:]
-    private var playerTeardownWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-    var waitingForPlayerTeardown: Bool { !playerTeardownWaiters.isEmpty }
+    let playerTeardown = PlayerTeardown()
+    nonisolated static let handoffTimeout: Duration = .seconds(8)
+    static let handoffFailure = "上一个播放器仍在关闭，请稍后重试。"
+    var waitingForPlayerTeardown: Bool { playerTeardown.waiting }
     @ObservationIgnored var closeInboxPlayer: (() -> Void)?
     var playing: Film? {
         didSet {
@@ -51,52 +169,41 @@ final class BeachSession {
     }
 
     func registerActivePlayer(_ token: UUID, stopPreview: (@MainActor () -> Void)? = nil) {
-        activePlayerTokens.insert(token)
-        previewStops[token] = stopPreview
+        playerTeardown.register(token, stopPreview: stopPreview)
     }
 
     func unregisterActivePlayer(_ token: UUID) {
-        previewStops[token] = nil
-        activePlayerTokens.remove(token)
-        guard activePlayerTokens.isEmpty else { return }
-        let waiters = playerTeardownWaiters.values
-        playerTeardownWaiters.removeAll()
-        waiters.forEach { $0.resume() }
+        playerTeardown.unregister(token)
     }
 
-    private func cancelTeardownWaiter(_ id: UUID) {
-        playerTeardownWaiters.removeValue(forKey: id)?.resume()
-    }
-
-    func stopActivePlayback() async {
-        guard !Task.isCancelled else { return }
+    @discardableResult
+    func stopActivePlayback(timeout: Duration = BeachSession.handoffTimeout) async -> Bool {
+        guard !Task.isCancelled else { return false }
         playing = nil
-        await waitForPlayerTeardown()
+        return await waitForPlayerTeardown(timeout: timeout)
     }
 
     // A replacement selected by the library must keep its new playing value.
-    func waitForPlayerTeardown() async {
-        guard !Task.isCancelled else { return }
-        // A detail grid can stay mounted behind the new player. Stop it now
-        // and keep its token until the decoder shutdown callback arrives.
-        let stops = previewStops.values
-        previewStops.removeAll()
-        stops.forEach { $0() }
-        guard !activePlayerTokens.isEmpty, !Task.isCancelled else { return }
-        let waiterID = UUID()
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                if activePlayerTokens.isEmpty || Task.isCancelled {
-                    continuation.resume()
-                } else {
-                    playerTeardownWaiters[waiterID] = continuation
-                }
-            }
-        } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.cancelTeardownWaiter(waiterID)
-            }
+    func prepareLibraryPlayer(_ id: UUID, timeout: Duration = BeachSession.handoffTimeout) async -> Bool {
+        guard !Task.isCancelled, !erased, playerID == id, playing != nil else { return false }
+        let ready = await waitForPlayerTeardown(timeout: timeout)
+        guard !Task.isCancelled, !erased, playerID == id, playing != nil else { return false }
+        guard ready else {
+            playing = nil
+            notice = Self.handoffFailure
+            return false
         }
+        return true
+    }
+
+    // Only abandon the request on timeout. Never release a renderer on its
+    // behalf. Account changes use the unbounded wait until every owner exits.
+    func waitForPlayerTeardown() async {
+        _ = await waitForPlayerTeardown(timeout: nil)
+    }
+
+    func waitForPlayerTeardown(timeout: Duration?, ignoring token: UUID? = nil) async -> Bool {
+        await playerTeardown.wait(timeout: timeout, ignoring: token)
     }
 
     func inboxFilm(for task: InboxTask) async throws -> Film? {

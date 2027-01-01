@@ -15,7 +15,7 @@ struct PlayerView: View {
     let startAt: Double
     let onProgress: (Double, Double, Bool, Double, Int, [Date: Double]) -> Void
     let onClose: () -> Void
-    let onRetry: () -> Void
+    let onRetry: PlaybackRetry
     let allowSegments: Bool
     let onBypass: () -> Void
     let routeAction: String?
@@ -23,6 +23,7 @@ struct PlayerView: View {
     @ObservedObject var orientation: PlayerOrientation
     let onSelect: (Film, EmbyStream?, EmbyPlaybackMode, Bool) -> Void
     let onStop: (Double) -> Void
+    let teardown: PlayerTeardown
     var customUserAgent: String? = nil
     var inboxItem: InboxItem? = nil
     var pendingStart: Double? = nil
@@ -80,7 +81,6 @@ struct PlayerView: View {
     @State private var videoViewport = CGSize.zero
     @State private var settingsOpen = false
     @State private var stoppedForDeletion = false
-    @State private var retryingInbox = false
     @State private var topBarHeight: CGFloat = 0
     @State private var viewingMarks: [ViewingMark] = []
     @State private var showingMarks = false
@@ -401,7 +401,7 @@ struct PlayerView: View {
                          duration: playback.seekable ? playback.duration : 0,
                          swiping: scrub != nil, marks: viewingMarks, onMark: librarySession == nil ? nil : recordMark,
                          onToggle: {
-                             if terminal { onRetry() } else { playback.toggle() }
+                             if terminal { retryPlayback() } else { playback.toggle() }
                          }, onSeek: { playback.seek($0, precise: true); reveal() },
                          onStow: stow, onExpand: { session?.playerMode = .fullScreen },
                          onResize: resizeWindow, onScrubbing: { floatingScrubbing = $0; reveal() })
@@ -623,7 +623,7 @@ struct PlayerView: View {
     private var playbackLifecycle: some View {
         subtitledPlayer
         .onAppear {
-            session?.registerActivePlayer(playerToken)
+            teardown.register(playerToken)
             previousIdle = UIApplication.shared.isIdleTimerDisabled
             UIApplication.shared.isIdleTimerDisabled = true
         }
@@ -652,11 +652,11 @@ struct PlayerView: View {
             remote.end()
             abortTransfer()
             let token = playerToken
-            let owner = session
+            let owner = teardown
             var remaining = 2
             let finished: @MainActor () -> Void = {
                 remaining -= 1
-                if remaining == 0 { owner?.unregisterActivePlayer(token) }
+                if remaining == 0 { owner.unregister(token) }
             }
             frames.reset(completion: finished)
             stream?.stop()
@@ -1062,7 +1062,6 @@ struct PlayerView: View {
             stoppedForDeletion = true
             updateIdleTimer()
         }, onDeleted: closePlayer)
-        .disabled(retryingInbox)
         .buttonStyle(.bordered)
         .tint(.white)
         .lineLimit(1)
@@ -1448,6 +1447,15 @@ struct PlayerView: View {
         .background(.black.opacity(0.64), in: Capsule())
     }
 
+    private func retryPlayback() {
+        if let inboxItem {
+            guard !inboxItem.deleted, !inboxItem.busy, inboxItem.task.playable else { return }
+            if allowFloating { session?.playerMode = .fullScreen }
+        }
+        onRetry.perform(position: playback.position, pendingSeek: playback.pendingResume,
+                        ended: playback.ended, stop: { playback.stop() })
+    }
+
     private var endState: some View {
         VStack(spacing: 14) {
             if stoppedForDeletion {
@@ -1462,23 +1470,11 @@ struct PlayerView: View {
                      : "尚未收到视频数据")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
-            Button {
-                if let inboxItem {
-                    retryingInbox = true
-                    playback.stop { [playback] in
-                        guard !inboxItem.deleted else { return }
-                        onProgress(playback.effectivePosition, playback.duration, playback.ended, 0, 0, [:])
-                        onRetry()
-                    }
-                } else {
-                    playback.stop()
-                    onRetry()
-                }
-            } label: {
+            Button(action: retryPlayback) {
                 Label(playback.failed || stoppedForDeletion ? "重新连接" : "重新播放", systemImage: "arrow.clockwise")
             }
             .buttonStyle(.borderedProminent)
-            .disabled(retryingInbox || inboxItem?.busy == true || inboxItem?.deleted == true || inboxItem?.task.playable == false)
+            .disabled(inboxItem?.busy == true || inboxItem?.deleted == true || inboxItem?.task.playable == false)
             .foregroundStyle(.black)
             if playback.failed, let routeAction {
                 Button(routeAction) {
@@ -1683,7 +1679,6 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var lastTime = Date()
     private var seekStarted: Date?
     private var staleSeekPositions: Set<Double> = []
-    private let seekQueue = DispatchQueue(label: "app.beach.playback.seek", qos: .userInitiated)
     private var queuedSeek: DispatchWorkItem?
     private var pendingTeardowns = 0
     private var teardownWaiters: [@MainActor () -> Void] = []
@@ -1695,8 +1690,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     var subtitleDelay = 0
     @Published var speed: Float = 1 { didSet { setRate(speed) } }
     // Zero is an explicit rewind. Only nil means there is no outstanding target.
-    private var pendingResume: Double?
-    var effectivePosition: Double { pendingResume ?? position }
+    private(set) var pendingResume: Double?
     private var started = false
     private var isInbox = false
     private var lastSave = Date()
@@ -2034,7 +2028,7 @@ final class Playback: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 self.queuedSeek = nil
             }
         }
-        seekQueue.async(execute: work)
+        self.player.enqueueVLCSeek(work)
     }
 
     private func save() {

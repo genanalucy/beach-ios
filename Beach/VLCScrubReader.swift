@@ -34,14 +34,16 @@ final class VLCScrubReader {
         defer {
             if serial == ticket && !captured { stop() }
         }
-        let before = await session.run { [url, direct, userAgent] session in
+        let before = await session.run { [url, direct, userAgent] session -> Int32? in
             let reuse = session.player != nil
-            let player = session.player ?? session.open(url: url, direct: direct, userAgent: userAgent, at: target)
+            guard let player = session.player ?? session.open(url: url, direct: direct, userAgent: userAgent, at: target)
+            else { return nil }
             let count = player.media?.statistics.displayedPictures ?? 0
             player.play()
             if reuse { player.time = VLCTime(int: Int32(min(target * 1000, Double(Int32.max)))) }
             return count
         }
+        guard let before else { return nil }
         for _ in 0..<100 {
             do { try await Task.sleep(for: .milliseconds(30)) } catch { return nil }
             guard ticket == serial, !Task.isCancelled, !session.failed else { return nil }
@@ -72,17 +74,9 @@ final class VLCScrubReader {
         decoder = nil
         let previous = Self.draining
         Self.draining = Task { @MainActor in
-            await session.run { $0.player?.stop() }
-            // VLCKit updates its cached state on the main queue. A failed open
-            // may never emit stopped, so bound the wait and release off-main.
-            for _ in 0..<50 {
-                if session.player?.state == .stopped { break }
-                try? await Task.sleep(for: .milliseconds(20))
-            }
-            await session.run {
-                $0.player?.drawable = nil
-                $0.player = nil
-            }
+            await session.stop()
+            session.player?.drawable = nil
+            await session.run { $0.vlcSession = nil }
             session.surface = nil
             await previous?.value
         }
@@ -105,7 +99,8 @@ private final class PreviewDecoder: @unchecked Sendable {
     private static let work = DispatchQueue(label: "app.beach.preview.vlc", qos: .userInitiated)
     enum Snapshot { case waiting, failed, image(Data) }
     var surface: UIView?
-    var player: VLCMediaPlayer?
+    var vlcSession: BeachVLCPlayer?
+    var player: VLCMediaPlayer? { vlcSession?.player }
 
     @MainActor init() {
         surface = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
@@ -126,8 +121,19 @@ private final class PreviewDecoder: @unchecked Sendable {
         }
     }
 
-    func open(url: URL, direct: Bool, userAgent: String?, at seconds: Double) -> VLCMediaPlayer {
-        let player = VLCMediaPlayer()
+    @MainActor func stop() async {
+        // An in-flight open can still register observers and enqueue MediaChanged.
+        guard await run({ $0.vlcSession != nil }) else { return }
+        vlcSession?.prepareForStop()
+        await withCheckedContinuation { stopped in
+            PlaybackStops.closeVLC(on: Self.work, close: { self.vlcSession?.stopAndWait() },
+                                   release: { stopped.resume() })
+        }
+    }
+
+    func open(url: URL, direct: Bool, userAgent: String?, at seconds: Double) -> VLCMediaPlayer? {
+        guard let session = BeachVLCPlayer() else { return nil }
+        let player = session.player
         let media = VLCMedia(url: url)
         media.addOption(":no-audio")
         media.addOption(":no-spu")
@@ -138,7 +144,7 @@ private final class PreviewDecoder: @unchecked Sendable {
         }
         player.drawable = surface
         player.media = media
-        self.player = player
+        vlcSession = session
         return player
     }
 }

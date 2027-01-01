@@ -28,10 +28,7 @@ struct InboxPlayerView: View {
     @AppStorage("beach.ui.entry") private var entry = "landscape"
     @StateObject private var orientation = PlayerOrientation()
     @State private var currentStream: InboxStream
-    @State private var attempt = 0
-    @State private var readyToPlay = false
-    @State private var loadingError: String?
-    @State private var resumePosition: Double? = nil
+    @State private var attempt = InboxPlaybackAttempt()
 
     init(item: InboxItem, stream: InboxStream, onClose: (() -> Void)? = nil) {
         self.item = item
@@ -40,6 +37,7 @@ struct InboxPlayerView: View {
     }
 
     private var allowFloating: Bool { onClose != nil && session != nil }
+    private var teardown: PlayerTeardown { session?.playerTeardown ?? attempt.localTeardown }
 
     private func close() {
         if let onClose { onClose() } else { dismiss() }
@@ -64,20 +62,20 @@ struct InboxPlayerView: View {
 
     var body: some View {
         ZStack {
-            if readyToPlay {
+            if attempt.readyToPlay {
                 PlayerView(film: film, title: item.task.title, url: currentStream.url, isDirect: true, mode: .direct,
-                           embyRoute: nil, canFallback: false, onFallback: { _ in }, startAt: resumePosition ?? 0,
+                           embyRoute: nil, canFallback: false, onFallback: { _ in }, startAt: attempt.resumePosition ?? 0,
                            onProgress: { position, _, completed, _, _, _ in
-                               resumePosition = completed ? 0 : position
-                           }, onClose: close, onRetry: retry, allowSegments: false, onBypass: {},
+                               attempt.resumePosition = completed ? 0 : position
+                           }, onClose: close, onRetry: .inbox(attempt), allowSegments: false, onBypass: {},
                            routeAction: nil, onSwitchRoute: {}, orientation: orientation,
-                           onSelect: { _, _, _, _ in }, onStop: { _ in },
+                           onSelect: { _, _, _, _ in }, onStop: { _ in }, teardown: teardown,
                            customUserAgent: currentStream.userAgent, inboxItem: item,
-                           pendingStart: resumePosition, allowFloating: allowFloating)
-                    .id(attempt)
+                           pendingStart: attempt.resumePosition, allowFloating: allowFloating)
+                    .id(attempt.id)
             } else {
                 Color.black.ignoresSafeArea()
-                if let loadingError {
+                if let loadingError = attempt.loadingError {
                     ContentUnavailableView {
                         Label("无法开始播放", systemImage: "play.slash")
                     } description: {
@@ -104,32 +102,27 @@ struct InboxPlayerView: View {
         .tint(.white)
         .interactiveDismissDisabled()
         .playerOrientation(orientation, entry: entry, enabled: !allowFloating || session?.playerMode == .fullScreen)
-        .task(id: attempt) { await start() }
+        .task(id: attempt.id) { await start() }
         .task(id: polling) { if polling { await item.poll() } }
     }
 
     private func retry() {
         if allowFloating { session?.playerMode = .fullScreen }
-        readyToPlay = false
-        loadingError = nil
-        attempt += 1
+        attempt.retry()
     }
 
     private func start() async {
-        guard !readyToPlay, !item.deleted else { return }
-        do {
-            if attempt == 0 {
+        guard !item.deleted else { return }
+        await attempt.start(teardown: teardown) {
+            if attempt.id == 0 {
                 try currentStream.validate()
             } else {
+                guard !item.deleted, session?.erased != true, session?.playing == nil else { return false }
                 let refreshed = try await item.client.stream(id: item.task.id)
-                guard !Task.isCancelled, !item.deleted else { return }
+                guard !Task.isCancelled, !item.deleted else { return false }
                 currentStream = refreshed
             }
-            if attempt > 0 { await session?.waitForPlayerTeardown() }
-            guard !Task.isCancelled, !item.deleted, session?.erased != true, session?.playing == nil else { return }
-            readyToPlay = true
-        } catch {
-            if !Task.isCancelled { loadingError = readableError(error) }
+            return !item.deleted && session?.erased != true && session?.playing == nil
         }
     }
 }

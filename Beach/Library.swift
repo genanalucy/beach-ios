@@ -43,6 +43,17 @@ struct Library: View {
                 if readyPlayerID == session.playerID {
                     NowPlaying(session: session, film: film)
                         .id(session.playerID)
+                } else if session.waitingForPlayerTeardown {
+                    let pendingID = session.playerID
+                    VStack(spacing: 16) {
+                        ProgressView("正在关闭上一个播放器…")
+                        Button("取消", role: .cancel) {
+                            guard session.playerID == pendingID, readyPlayerID != pendingID else { return }
+                            session.playing = nil
+                        }
+                    }
+                    .padding()
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
                 }
             } else if let request = inbox.playing {
                 InboxPlayerView(item: request.item, stream: request.stream, onClose: {
@@ -52,12 +63,12 @@ struct Library: View {
             }
         }
         .task(id: session.playing == nil ? nil : session.playerID) {
-            guard session.playing != nil, !Task.isCancelled else { return }
+            guard session.playing != nil, readyPlayerID != session.playerID, !Task.isCancelled else { return }
             let id = session.playerID
             inbox.closePlayback()
             // Wait before mounting NowPlaying, which registers a token of its own.
-            await session.waitForPlayerTeardown()
-            guard !Task.isCancelled, !session.erased, session.playerID == id, session.playing != nil else { return }
+            guard await session.prepareLibraryPlayer(id), !Task.isCancelled,
+                  session.playerID == id, session.playing != nil, !session.erased else { return }
             readyPlayerID = id
         }
         .sheet(isPresented: $session.editingServer) {
@@ -164,10 +175,10 @@ private struct NowPlaying: View {
                 PlayerView(film: item, title: film.title, url: url, isDirect: direct, mode: mode,
                            embyRoute: selected?.route, canFallback: canFallback, onFallback: fallback,
                            startAt: continuation ?? (resume ? (item.state.resume?.seconds ?? 0) : 0),
-                           onProgress: save, onClose: close, onRetry: retry,
+                           onProgress: save, onClose: close, onRetry: .library(retry),
                            allowSegments: allowSegments, onBypass: bypass,
                            routeAction: routeAction, onSwitchRoute: switchRoute, orientation: orientation,
-                           onSelect: changed, onStop: stopped)
+                           onSelect: changed, onStop: stopped, teardown: session.playerTeardown)
                     .id(attempt)
             } else {
                 Color.black.ignoresSafeArea()
@@ -220,8 +231,9 @@ private struct NowPlaying: View {
             if !presented { orientation.recheck() }
         }
         .task { try? await session.loadPlaylists() }
-        .task(id: attempt) {
-            guard !choose else { return }
+        .task(id: attempt) { [attempt] in
+            guard !choose, url == nil else { return }
+            let owner = session.playerID
             do {
                 if !checkedSources, session.client.emby != nil {
                     let updated = try await session.playbackFilm(film)
@@ -252,8 +264,19 @@ private struct NowPlaying: View {
                 } else {
                     link = try await session.links.resolve(film.id) { try await client.playback(film) }
                 }
-                if !Task.isCancelled { url = link }
-            } catch { if !Task.isCancelled { self.error = "获取播放地址失败\n" + readableError(error) } }
+                // NowPlaying stays mounted across attempts. Its child keeps a
+                // separate token until both playback and previews have stopped.
+                let ready = await session.waitForPlayerTeardown(timeout: BeachSession.handoffTimeout,
+                                                               ignoring: playerToken)
+                guard !Task.isCancelled, self.attempt == attempt, !session.erased,
+                      session.playerID == owner, session.playing != nil else { return }
+                guard ready else { self.error = BeachSession.handoffFailure; return }
+                url = link
+            } catch {
+                if !Task.isCancelled, self.attempt == attempt {
+                    self.error = "获取播放地址失败\n" + readableError(error)
+                }
+            }
         }
     }
 

@@ -4,36 +4,33 @@ import UIKit
 
 /// AVFoundation setup, tolerance changes and teardown may all block on the asset.
 /// Never share an asset with a cancelled reader or touch it from the UI.
-private actor NativeScrubReader {
-    private var generator: AVAssetImageGenerator?
-    private var asset: AVURLAsset?
-    private var closed = false
+private final class NativeScrubGenerator: ScrubImageGenerator {
+    typealias Request = (seconds: Double, tolerance: CMTime)
+    typealias Frame = (CGImage, Double)
+    private let generator: AVAssetImageGenerator
+    private let asset: AVURLAsset
 
-    func read(url: URL, direct: Bool, userAgent: String?, seconds: Double, tolerance: CMTime) async -> (CGImage, Double)? {
-        guard !closed, !Task.isCancelled else { return nil }
-        if generator == nil {
-            let options: [String: Any] = direct ? [AVURLAssetHTTPUserAgentKey: userAgent ?? RedirectTarget.playbackUserAgent] : [:]
-            let source = AVURLAsset(url: url, options: options)
-            asset = source
-            let reader = AVAssetImageGenerator(asset: source)
-            reader.appliesPreferredTrackTransform = true
-            reader.maximumSize = CGSize(width: 384, height: 216)
-            generator = reader
-        }
-        guard let generator else { return nil }
-        generator.requestedTimeToleranceBefore = tolerance
-        generator.requestedTimeToleranceAfter = tolerance
-        guard let sample = try? await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)),
-              !closed, sample.actualTime.seconds.isFinite else { return nil }
-        return (sample.image, sample.actualTime.seconds)
+    init(url: URL, direct: Bool, userAgent: String?) {
+        let options: [String: Any] = direct ? [AVURLAssetHTTPUserAgentKey: userAgent ?? RedirectTarget.playbackUserAgent] : [:]
+        asset = AVURLAsset(url: url, options: options)
+        generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 384, height: 216)
     }
 
-    func stop() {
-        closed = true
-        generator?.cancelAllCGImageGeneration()
-        generator = nil
-        asset?.cancelLoading()
-        asset = nil
+    func generate(_ request: Request, completion: @escaping @Sendable (Frame?) -> Void) {
+        generator.requestedTimeToleranceBefore = request.tolerance
+        generator.requestedTimeToleranceAfter = request.tolerance
+        let time = CMTime(seconds: request.seconds, preferredTimescale: 600)
+        generator.generateCGImageAsynchronously(for: time) { image, actual, error in
+            guard error == nil, let image, actual.seconds.isFinite else { completion(nil); return }
+            completion((image, actual.seconds))
+        }
+    }
+
+    func cancel() {
+        generator.cancelAllCGImageGeneration()
+        asset.cancelLoading()
     }
 }
 
@@ -46,8 +43,8 @@ final class ScrubFrames: ObservableObject {
     private(set) var showingKeyframe = false
 
     private var url: URL?
-    private var native: NativeScrubReader?
-    private var nativeDrain: Task<Void, Never>?
+    private var native: NativeScrubReader<NativeScrubGenerator>?
+    private var nativeDrain = ScrubReadDrain()
     private var fallback: MPVScrubReader?
     private var gridFallback: VLCScrubReader?
     private var direct = false
@@ -155,7 +152,9 @@ final class ScrubFrames: ObservableObject {
                 fallback = MPVScrubReader(url: url, direct: direct, userAgent: userAgent)
             }
         } else if native == nil {
-            native = NativeScrubReader()
+            native = NativeScrubReader { [direct, userAgent] in
+                NativeScrubGenerator(url: url, direct: direct, userAgent: userAgent)
+            }
         }
         let useFallback = preferFallback
         // A stationary press and short clips need only one exact MPV read.
@@ -164,7 +163,7 @@ final class ScrubFrames: ObservableObject {
         let tolerance = precise ? CMTime.zero : CMTime(seconds: radius, preferredTimescale: 600)
         serial &+= 1
         let ticket = serial
-        pending = Task { [weak self, native, fallback, gridFallback, duration, direct, userAgent] in
+        pending = Task { [weak self, native, fallback, gridFallback, duration] in
             guard self?.serial == ticket, !Task.isCancelled else { return }
             let result: Frame?
             if useFallback {
@@ -176,8 +175,7 @@ final class ScrubFrames: ObservableObject {
                           let cg = picture.cgImage {
                     result = Frame(time: actual, image: picture, cost: cg.bytesPerRow * cg.height, keyframe: !precise)
                 } else { result = nil }
-            } else if let (cg, actual) = await native?.read(url: url, direct: direct, userAgent: userAgent,
-                                                            seconds: time, tolerance: tolerance) {
+            } else if let (cg, actual) = await native?.read((time, tolerance)) {
                 result = Frame(time: actual, image: UIImage(cgImage: cg),
                                cost: cg.bytesPerRow * cg.height)
             } else { result = nil }
@@ -252,11 +250,7 @@ final class ScrubFrames: ObservableObject {
     private func discardNative() {
         guard let native else { return }
         self.native = nil
-        let previous = nativeDrain
-        nativeDrain = Task.detached(priority: .userInitiated) {
-            await native.stop()
-            await previous?.value
-        }
+        nativeDrain.stopNative { await native.stop() }
     }
 
     private func cancelRead() {
@@ -267,13 +261,7 @@ final class ScrubFrames: ObservableObject {
         timeout = nil
         if let pending {
             if !preferFallback { discardNative() }
-            // AVFoundation may synchronously run a cancellation handler.
-            let previous = nativeDrain
-            nativeDrain = Task.detached(priority: .userInitiated) {
-                pending.cancel()
-                await previous?.value
-                await pending.value
-            }
+            nativeDrain.cancel(pending, native: !preferFallback)
         }
         pending = nil
         fallback?.stop()
@@ -314,8 +302,7 @@ final class ScrubFrames: ObservableObject {
         }
         MPVScrubReader.whenStopped(finished)
         VLCScrubReader.whenStopped(finished)
-        // cancelRead keeps pending in the drain even after a timeout or hide.
-        let drain = nativeDrain
+        let drain = nativeDrain.completion
         Task { @MainActor in
             await drain?.value
             await cancelledWarmup?.value

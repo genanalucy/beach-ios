@@ -14,15 +14,17 @@ enum PlaybackKernel: String, CaseIterable {
 @MainActor
 final class PlaybackEngine: NSObject, ObservableObject {
     let kernel: PlaybackKernel
-    let vlc: VLCMediaPlayer?
+    private var vlcSession: BeachVLCPlayer?
+    var vlc: VLCMediaPlayer? { vlcSession?.player }
     @Published private(set) var mpv: MPVPlayback?
     private var originalVolume: Int32 = 100
-    private var pendingStops = 0
-    private var stopWaiters: [() -> Void] = []
+    private let stops = PlaybackStops()
+    private var startedVLC = false
+    private weak var routeSurface: UIView?
 
     init(kernel: PlaybackKernel = .current) {
         self.kernel = kernel
-        vlc = kernel == .vlc ? VLCMediaPlayer() : nil
+        vlcSession = kernel == .vlc ? BeachVLCPlayer() : nil
         super.init()
     }
 
@@ -40,7 +42,14 @@ final class PlaybackEngine: NSObject, ObservableObject {
     }
 
     func open(_ url: URL, direct: Bool, cacheMS: Int, muted: Bool, userAgent: String? = nil) {
-        if let vlc {
+        if kernel == .vlc {
+            // A source probe may retry on this engine while its previous
+            // route is draining. Never reopen the player being stopped.
+            if vlc == nil {
+                vlcSession = BeachVLCPlayer()
+                vlc?.drawable = routeSurface
+            }
+            guard let vlc else { return }
             let media = VLCMedia(url: url)
             PlaybackDecoder.configure(media, cacheMS: cacheMS)
             if direct {
@@ -67,31 +76,44 @@ final class PlaybackEngine: NSObject, ObservableObject {
         }
     }
 
-    func start() { mpv?.start(); vlc?.play() }
-    func play() { mpv?.play(); vlc?.play() }
+    private func playVLC() {
+        guard let vlc else { return }
+        stops.whenStopped { [weak self, weak vlc] in
+            guard let self, let vlc, self.vlc === vlc else { return }
+            startedVLC = true
+            vlc.play()
+        }
+    }
+
+    func start() { mpv?.start(); playVLC() }
+    func play() { mpv?.play(); playVLC() }
     func pause() { mpv?.pause(); vlc?.pause() }
+    func enqueueVLCSeek(_ work: DispatchWorkItem) { stops.vlcQueue.async(execute: work) }
+
     func stop(detach: Bool = true, completion: (() -> Void)? = nil) {
         if let mpv {
-            pendingStops += 1
+            let finish = stops.begin()
             self.mpv = nil
-            mpv.stop { [self] in
-                pendingStops -= 1
-                guard pendingStops == 0 else { return }
-                let waiters = stopWaiters
-                stopWaiters.removeAll()
-                waiters.forEach { $0() }
-            }
+            mpv.stop(completion: finish)
         }
-        vlc?.delegate = nil
-        vlc?.stop()
-        if detach { vlc?.drawable = nil }
+        if detach { routeSurface = nil }
+        if let session = vlcSession {
+            vlcSession = nil
+            let vlc = session.player
+            session.prepareForStop()
+            if !detach { routeSurface = vlc.drawable as? UIView }
+            // The queue exclusively owns shutdown. The main actor retains
+            // the old player and its drawable until native close has returned.
+            nonisolated(unsafe) let retired = session
+            stops.stopVLC(started: startedVLC, close: { retired.stopAndWait() },
+                          release: { vlc.drawable = nil })
+            startedVLC = false
+        }
         whenStopped(completion)
     }
 
     // Timeout, retry or close can start teardown before the view disappears.
     func whenStopped(_ completion: (() -> Void)?) {
-        guard let completion else { return }
-        if pendingStops == 0 { completion() }
-        else { stopWaiters.append(completion) }
+        stops.whenStopped(completion)
     }
 }
