@@ -3,26 +3,28 @@ import SwiftUI
 struct RecommendationLibrary: View {
     @Environment(BeachSession.self) private var session
     let hidden: Bool
-    @State private var seed: Int
-    @State private var films: [Film] = []
-    @State private var offset = 0
-    @State private var more = false
+    @State private var pages: RecommendationPages
+    @State private var visible = Set<Int>()
     @State private var loading: UUID?
     @State private var failure: String?
 
-    init(hidden: Bool, initialSeed: Int = 0) {
+    init(hidden: Bool, initialOrder: RecommendationOrder = .init(), sort: HomeLayout.Sort = .original) {
         self.hidden = hidden
-        _seed = State(initialValue: initialSeed)
+        _pages = State(initialValue: RecommendationPages(order: initialOrder, sort: sort))
     }
+
+    private var films: [Film] { pages.films }
 
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 20) {
-                FilmGrid(films: films, recommendation: true, hidden: hidden)
+                FilmGrid(films: films, recommendation: true, hidden: hidden) { id, shown in
+                    if shown { visible.insert(id) } else { visible.remove(id) }
+                }
                 if let failure {
                     RetryStrip(message: failure) { await fetch(reset: films.isEmpty) }
-                } else if more {
-                    ProgressView().task(id: offset) { await fetch(reset: false) }
+                } else if pages.more {
+                    ProgressView().task(id: pages.offset) { await fetch(reset: false) }
                 } else if films.isEmpty {
                     if loading != nil { LoadingGrid() }
                     else {
@@ -32,24 +34,28 @@ struct RecommendationLibrary: View {
                 }
             }.padding(.vertical)
         }
+        .id(pages.generation)
         .beachBackground()
         .navigationTitle(hidden ? "不感兴趣" : "为你推荐")
         .toolbar {
             if !hidden {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("换一批", systemImage: "shuffle") {
-                        seed = Int.random(in: 1...1_000_000)
+                        let first = films.firstIndex { visible.contains($0.id) } ?? 0
+                        let start = min(first, max(0, films.count - 20))
+                        let previous = Set(films.dropFirst(start).prefix(20).map(\.id))
+                        let next = pages.order.shuffled(excluding: previous)
+                        visible.removeAll()
+                        pages.restart(order: next)
                     }.disabled(loading != nil)
                 }
             }
         }
-        .task(id: seed) { await fetch(reset: true) }
+        .task(id: pages.generation) { await fetch(reset: true) }
         .onChange(of: session.recommendationChange) { _, change in
-            guard let change, change.hidden != hidden else { return }
-            if films.contains(where: { $0.id == change.id }) {
-                films.removeAll { $0.id == change.id }
-                offset = max(0, offset - 1)
-            }
+            guard change != nil else { return }
+            visible.removeAll()
+            pages.restart()
         }
         .refreshable { await fetch(reset: true) }
     }
@@ -57,18 +63,20 @@ struct RecommendationLibrary: View {
     private func fetch(reset: Bool) async {
         guard reset || loading == nil else { return }
         let id = UUID()
+        let generation = pages.generation
+        let order = pages.order
         loading = id
         failure = nil
         defer { if loading == id { loading = nil } }
-        let start = reset ? 0 : offset
+        let start = reset ? 0 : pages.offset
         do {
-            let page = try await session.client.recommendations(hidden: hidden, seed: seed, offset: start)
+            let page = try await session.client.recommendations(hidden: hidden, seed: order.seed, offset: start,
+                                                                 exclude: order.exclude)
             let rows = await session.queue.overlay(page.items)
-            guard loading == id, !Task.isCancelled else { return }
-            var seen = Set(reset ? [] : films.map(\.id))
-            films = (reset ? [] : films) + rows.filter { seen.insert($0.id).inserted }
-            offset = start + page.items.count
-            more = page.hasMore && !page.items.isEmpty
-        } catch { if !Task.isCancelled && loading == id { failure = readableError(error) } }
+            guard generation == pages.generation, loading == id, !Task.isCancelled else { return }
+            pages.receive(LibraryPage(items: rows, hasMore: page.hasMore), reset: reset)
+        } catch {
+            if generation == pages.generation && !Task.isCancelled && loading == id { failure = readableError(error) }
+        }
     }
 }

@@ -217,26 +217,33 @@ actor DailyQueue {
         }
     }
 
-    func receivedHome(_ home: BeachHome) async -> BeachHome {
-        guard !invalidated else { return BeachHome() }
-        // Record raw server values only. Overlaying pending watched seconds
-        // before remembering them would add the same delta on each request.
-        for film in home.continuing + home.recent + home.recommended {
-            confirmed[film.id] = reconciled(film).state
+    func prepareHome(_ home: BeachHome, recordServerStates: Bool) async -> (visible: BeachHome, snapshot: BeachHome) {
+        guard !invalidated else { return (BeachHome(), BeachHome()) }
+        if recordServerStates {
+            for film in home.continuing + home.recent + home.recommended {
+                confirmed[film.id] = reconciled(film).state
+            }
         }
-        return await overlay(home, save: true)
+        let visible = await overlay(home)
+        return (visible, reconciled(home))
+    }
+
+    // Only the accepted server snapshot can be saved. Pending watched seconds are a delta.
+    private func reconciled(_ home: BeachHome) -> BeachHome {
+        var fresh = home
+        fresh.continuing = home.continuing.map(reconciled).filter { $0.state.resume != nil }
+        fresh.recent = home.recent.map(reconciled)
+        fresh.recommended = home.recommended.map(reconciled)
+        return fresh
     }
 
     func overlay(_ home: BeachHome, save: Bool = false) async -> BeachHome {
-        if save {
-            // Persist only server state. Pending watched seconds are a delta.
-            let fresh = BeachHome(continuing: home.continuing.map(reconciled).filter { $0.state.resume != nil },
-                                  recent: home.recent.map(reconciled), recommended: home.recommended.map(reconciled))
-            await cache?.writeHome(fresh)
-        }
+        if save { await cache?.writeHome(reconciled(home)) }
         let recent = records.changes.contains { $0.edit.field == "progress" } ? await cache?.recent() ?? [] : []
-        var result = BeachHome(continuing: overlay(home.continuing).filter { $0.state.resume != nil },
-                               recent: overlay(home.recent), recommended: overlay(home.recommended))
+        var result = home
+        result.continuing = overlay(home.continuing).filter { $0.state.resume != nil }
+        result.recent = overlay(home.recent)
+        result.recommended = overlay(home.recommended)
         let updates = records.changes.filter { $0.edit.field == "progress" }
         guard !updates.isEmpty else { return result }
         // Pending watch time is a delta. Apply it to the original record only once.

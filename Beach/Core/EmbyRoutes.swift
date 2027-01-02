@@ -43,7 +43,7 @@ extension EmbyStore {
         case "home":
             try await hydrate()
             return try encode.encode(BeachHome(continuing: continuingFilms(), recent: Array(all.prefix(20)),
-                recommended: suggestions(seed:0,limit:20,offset:0).items))
+                recommended: suggestions(seed: seed, limit: 20, offset: 0).items))
         case "library", "discover-films":
             return try encode.encode(browse(p,offset:offset,limit:limit))
         case "discover-facets": return try facets(p)
@@ -81,7 +81,9 @@ extension EmbyStore {
                 try saveLocal()
                 return try jsonObject(["id":id, "hidden":flag])
             }
-            return try encode.encode(suggestions(seed:seed,limit:limit,offset:offset,hidden:p["scope"] == "hidden"))
+            let exclude = Set((p["exclude"] ?? "").split(separator: ",").compactMap { Int($0) })
+            return try encode.encode(suggestions(seed: seed, limit: limit, offset: offset,
+                                               hidden: p["scope"] == "hidden", exclude: exclude))
         case "personal":
             let history = viewed()
             return try encode.encode(PersonalSummary(history: history.count, unfinished:history.filter { $0.state.resume != nil }.count,

@@ -53,9 +53,8 @@ enum FrameSmoke {
             throw Failure.missingFixture
         }
         let fixture = try Data(contentsOf: url)
-        let server = VideoLoopback(total: Int64(fixture.count), mime: "video/mp4") { offset in
-            guard offset == 0 else { throw Failure.missingFixture }
-            return fixture
+        let server = VideoLoopback(total: Int64(fixture.count), mime: "video/mp4") { range in
+            fixture[Int(range.lowerBound)..<Int(range.upperBound)]
         }
         defer { server.stop() }
         let remote = try await server.start()
@@ -69,7 +68,7 @@ enum FrameSmoke {
         client.cancel()
         // The original endpoint is now unavailable. AVFoundation can decode
         // both frames only if the loopback serves the saved block correctly.
-        let playback = VideoLoopback(total: feed.total, mime: feed.mime) { try await feed.read($0) }
+        let playback = VideoLoopback(total: feed.total, mime: feed.mime) { try await feed.readRange($0) }
         defer { playback.stop() }
         let media = try await playback.start()
         let frames = ScrubFrames()
@@ -113,7 +112,7 @@ enum FrameSmoke {
         MPVScrubReader.modes.removeAll()
         let vlcOpens = VLCScrubReader.opens
         let mpvOpens = MPVScrubReader.opens
-        frames.prepare(url: URL(fileURLWithPath: "/tmp/interactive.mkv"), direct: false)
+        frames.prepare(url: URL(string: "http://127.0.0.1:8080/interactive.mkv")!, direct: false)
         defer { frames.reset() }
         for tick in 0..<100 {
             frames.request(seconds: Double(tick), duration: 180)
@@ -138,9 +137,18 @@ enum FrameSmoke {
             if frames.displayedTime != nil { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        guard VLCScrubReader.opens == vlcOpens, MPVScrubReader.opens == mpvOpens + 2,
-              !MPVScrubReader.modes.contains(true),
-              frames.displayedTime == 91, frames.image != nil else { throw Failure.fallbackLifecycle }
+        guard VLCScrubReader.opens == vlcOpens, MPVScrubReader.opens == mpvOpens + 1,
+              MPVScrubReader.modes.last == true,
+              frames.displayedTime == 88, frames.image != nil else { throw Failure.fallbackLifecycle }
+        frames.hide()
+        frames.request(seconds: 27, duration: 180, cached: true)
+        guard MPVScrubReader.opens == mpvOpens + 1 else { throw Failure.fallbackLifecycle }
+        frames.releaseDecoders()
+        frames.request(seconds: 41, duration: 180, cached: true)
+        guard MPVScrubReader.opens == mpvOpens + 2 else { throw Failure.fallbackLifecycle }
+        frames.hide()
+        try await Task.sleep(for: .milliseconds(200))
+        guard frames.displayedTime == nil, frames.image == nil else { throw Failure.staleImage }
     }
 
     private static func fallbackAccuracy(_ frames: ScrubFrames) async throws {
@@ -155,19 +163,14 @@ enum FrameSmoke {
             MPVScrubReader.failKeyframe = fail
             frames.request(seconds: 11, duration: 180)
             frames.request(seconds: target, duration: 180)
-            // The first read starts at 140 ms and finishes after the 160 ms settle timer.
+            // A usable nearby keyframe avoids a second software decode.
             for _ in 0..<100 {
-                if MPVScrubReader.modes.count >= 2 { break }
+                if frames.displayedTime != nil { break }
                 try await Task.sleep(for: .milliseconds(10))
             }
-            guard MPVScrubReader.modes == [true, false],
-                  fail || (frames.displayedTime == 8 && frames.showingKeyframe) else { throw Failure.fallbackLifecycle }
-            for _ in 0..<100 {
-                if frames.displayedTime == target { break }
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            guard frames.displayedTime == target, !frames.showingKeyframe,
-                  !frames.unavailable, MPVScrubReader.modes == [true, false] else { throw Failure.fallbackLifecycle }
+            guard frames.displayedTime == (fail ? target : 8), frames.showingKeyframe == !fail,
+                  !frames.unavailable, MPVScrubReader.modes == (fail ? [true, false] : [true])
+            else { throw Failure.fallbackLifecycle }
             frames.hide()
             if target == 13 && !fail {
                 frames.request(seconds: 8, duration: 180)
@@ -180,10 +183,10 @@ enum FrameSmoke {
             if duration < 30 { frames.request(seconds: 11, duration: duration) }
             frames.request(seconds: 13, duration: duration)
             for _ in 0..<100 {
-                if frames.displayedTime == 13 { break }
+                if frames.displayedTime == 8 { break }
                 try await Task.sleep(for: .milliseconds(10))
             }
-            guard frames.displayedTime == 13, MPVScrubReader.modes == [false] else { throw Failure.fallbackLifecycle }
+            guard frames.displayedTime == 8, MPVScrubReader.modes == [true] else { throw Failure.fallbackLifecycle }
         }
     }
 
@@ -203,9 +206,9 @@ enum FrameSmoke {
 
         // A slow MP4 index must have time to arrive before switching to the VLC test double.
         let available = ContinuousClock.now.advanced(by: .milliseconds(3250))
-        let slow = VideoLoopback(total: feed.total, mime: feed.mime) { offset in
+        let slow = VideoLoopback(total: feed.total, mime: feed.mime) { range in
             try await Task.sleep(until: available, clock: .continuous)
-            return try await feed.read(offset)
+            return try await feed.readRange(range)
         }
         defer { slow.stop() }
         let url = try await slow.start()
@@ -244,9 +247,9 @@ enum FrameSmoke {
     private static func drag(_ frames: ScrubFrames, feed: VideoFeed) async throws {
         // A cold request finishes after several drag events. The first decoded
         // frame must still appear, even as the finger continues to move.
-        let slow = VideoLoopback(total: feed.total, mime: feed.mime) { offset in
+        let slow = VideoLoopback(total: feed.total, mime: feed.mime) { range in
             try await Task.sleep(for: .milliseconds(150))
-            return try await feed.read(offset)
+            return try await feed.readRange(range)
         }
         defer { slow.stop() }
         let url = try await slow.start()

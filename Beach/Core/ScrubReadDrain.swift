@@ -1,5 +1,31 @@
 import Foundation
 
+enum ScrubPreviewPolicy {
+    struct Warmup {
+        private var deadline: ContinuousClock.Instant?
+
+        mutating func waitUntil(cached: Bool, now: ContinuousClock.Instant = .now) -> ContinuousClock.Instant? {
+            let end = deadline ?? now.advanced(by: .milliseconds(140))
+            deadline = end
+            return !cached && now < end ? end : nil
+        }
+    }
+
+    static func idleTimeout(for url: URL) -> Duration? {
+        url.isFileURL || url.host == "127.0.0.1" ? nil : .seconds(20)
+    }
+
+    enum Seek { case keyframe, exact, skip }
+
+    static func seek(target: Double, settled: Bool, attempted: Double?, displayed: Double?) -> Seek {
+        if let displayed, abs(displayed - target) <= (settled ? 0.04 : 0.25) { return .skip }
+        guard attempted == target else { return .keyframe }
+        guard settled else { return .skip }
+        if let displayed, abs(displayed - target) <= 8 { return .skip }
+        return .exact
+    }
+}
+
 protocol ScrubImageGenerator {
     associatedtype Request: Sendable
     associatedtype Frame: Sendable

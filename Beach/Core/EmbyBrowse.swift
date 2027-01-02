@@ -87,9 +87,30 @@ extension EmbyStore {
         historyIDs().compactMap { cards[$0] }
     }
 
-    func suggestions(seed: Int, limit: Int, offset: Int, hidden: Bool = false, related: Film? = nil) -> LibraryPage {
-        if let cached = ranking, cached.seed == seed, cached.hidden == hidden, cached.related == related?.id,
-           local.personal.follows == cached.follows {
+    // SplitMix64 finalizer avoids correlated draws for sequential catalog IDs.
+    // Midpoints of 52-bit buckets keep both logarithms finite.
+    private static func recommendationNoise(seed: Int, id: Int) -> Double {
+        var bits = UInt64(truncatingIfNeeded: seed) &* 0x9e3779b97f4a7c15 &+ UInt64(truncatingIfNeeded: id)
+        bits = (bits ^ (bits >> 30)) &* 0xbf58476d1ce4e5b9
+        bits = (bits ^ (bits >> 27)) &* 0x94d049bb133111eb
+        bits ^= bits >> 31
+        let draw = (Double(bits >> 12) + 0.5) / 4_503_599_627_370_496
+        return -log(-log(draw)) * 85
+    }
+
+    func suggestions(seed: Int, limit: Int, offset: Int, hidden: Bool = false, related: Film? = nil,
+                     exclude: Set<Int> = [], now: Date = Date()) -> LibraryPage {
+        let rotate = related == nil && !hidden
+        var effectiveSeed = seed
+        if rotate && seed == 0 {
+            // A page opened before midnight must finish with the original ordering.
+            if offset == 0 || dailyRecommendationSeed == nil {
+                dailyRecommendationSeed = Int(now.timeIntervalSince1970 / 86400)
+            }
+            effectiveSeed = dailyRecommendationSeed ?? seed
+        }
+        if let cached = ranking, cached.seed == effectiveSeed, cached.hidden == hidden, cached.related == related?.id,
+           local.personal.follows == cached.follows, cached.exclude == exclude {
             let page = cached.rows.dropFirst(offset).prefix(limit).compactMap { id, reason -> Film? in
                 guard var card = cards[id] else { return nil }
                 card.recommendationReason = reason
@@ -98,9 +119,13 @@ extension EmbyStore {
             return LibraryPage(items: page, hasMore: offset + limit < cached.rows.count)
         }
         var weights = [String:Int]()
+        var frequency = [String:Int]()
         var candidates: [(film:Film, tokens:[String])] = []
-        for film in all {
-            let tokens = labels(film)
+        let catalog = all
+        for film in catalog {
+            var unique = Set<String>()
+            let tokens = labels(film).filter { unique.insert($0).inserted }
+            for key in tokens { frequency[key, default: 0] += 1 }
             let blocked = film.state.feedback == "dislike" || local.personal.films[film.id]?.hidden == true
                 || (1..<40).contains(film.state.rating)
             if !blocked {
@@ -112,19 +137,40 @@ extension EmbyStore {
         }
         for item in local.personal.follows { weights[item.kind + ":" + item.name, default: 0] += 12 }
         let reference = Set(related.map(labels) ?? [])
-        var ranking = [(Int,Int,Film)]()
+        let size = Double(catalog.count + 1)
+        let scale = log(size)
+        var signals = [String:Double]()
+        for (key, count) in frequency {
+            let weight = weights[key] ?? 0
+            let shared = reference.contains(key)
+            guard weight > 0 || shared else { continue }
+            let idf = catalog.count <= 1 ? 1 : log(size / Double(count + 1)) / scale
+            let affinity = sqrt(Double(min(30, weight)) / 30)
+            signals[key] = idf * (related == nil ? 500 * affinity : (shared ? 1200 : 0) + 50 * affinity)
+        }
+        var ranking = [(Double,Int,Film)]()
         for (index, entry) in candidates.enumerated() {
             var item = entry.film
-            var best = 0, reason = ""
-            var total = 0
+            var best = 0.0, second = 0.0, third = 0.0
+            var reason = ""
             for key in entry.tokens {
-                let strength = min(30, weights[key] ?? 0) + (reference.contains(key) ? 50 : 0)
-                total += strength
-                if strength > best { best = strength; reason = String(key.drop(while: { $0 != ":" }).dropFirst()) }
+                guard let strength = signals[key], strength > third else { continue }
+                if strength > best {
+                    third = second
+                    second = best
+                    best = strength
+                    reason = String(key.drop(while: { $0 != ":" }).dropFirst())
+                } else if strength > second {
+                    third = second
+                    second = strength
+                } else { third = strength }
             }
+            // A weighted mean of the strongest three signals bounds the influence of long tag lists.
+            let affinity = 0.60 * best + 0.25 * second + 0.15 * third
             let fresh = !watched(item) && item.state.position < 1
-            let jitter = beachID("\(seed)-\(item.id)") % (seed == 0 ? 48 : 240)
-            let score = (item.artworkID == nil ? 0 : 2000) + (fresh ? 600 : 0) + min(500,total) + jitter
+            let noise = rotate ? Self.recommendationNoise(seed: effectiveSeed, id: item.id) : 0
+            let freshness = fresh ? (related == nil ? 600.0 : 60.0) : 0
+            let score = (item.artworkID == nil ? 0.0 : 2000.0) + freshness + affinity + noise
             item.recommendationReason = reason.isEmpty ? (fresh ? "未看过" : "再次发现") : "符合你的偏好 · " + reason
             ranking.append((score,index,item))
         }
@@ -138,8 +184,10 @@ extension EmbyStore {
         }
         // Preserve illustrated choices even when only a handful of actors are indexed.
         let sequence = result + deferred
-        let sorted = sequence.filter { $0.coverKey != nil } + sequence.filter { $0.coverKey == nil }
-        self.ranking = (seed, hidden, related?.id, local.personal.follows, sorted.map { ($0.id, $0.recommendationReason ?? "") })
+        let illustrated = sequence.filter { $0.coverKey != nil } + sequence.filter { $0.coverKey == nil }
+        let sorted = rotate ? illustrated.demoting(exclude) : illustrated
+        self.ranking = (effectiveSeed, hidden, related?.id, local.personal.follows, exclude,
+                        sorted.map { ($0.id, $0.recommendationReason ?? "") })
         return LibraryPage(items: Array(sorted.dropFirst(offset).prefix(limit)), hasMore: offset+limit < sorted.count)
     }
 

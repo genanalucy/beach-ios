@@ -8,12 +8,9 @@ enum LoopbackSmoke {
 
     static func run() async throws {
         let total = 2_097_352
-        let server = VideoLoopback(total: Int64(total), mime: "video/mp4") { offset in
-            switch offset {
-            case 0: return Data(repeating: 0, count: 2_097_152)
-            case 2_097_152: return Data(repeating: 1, count: 200)
-            default: throw URLError(.badServerResponse)
-            }
+        let server = VideoLoopback(total: Int64(total), mime: "video/mp4") { range in
+            guard range.count <= 3 else { throw URLError(.badServerResponse) }
+            return Data(repeating: range.lowerBound < 2_097_152 ? 0 : 1, count: range.count)
         }
         defer { server.stop() }
         let url = try await server.start()

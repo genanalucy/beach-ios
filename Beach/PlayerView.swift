@@ -707,7 +707,8 @@ struct PlayerView: View {
         }
         .onChange(of: scrub) { _, target in
             if let target, fullScreen, previewEnabled, phase == .active, !terminal {
-                frames.request(seconds: target, duration: playback.duration, waitForRest: scrubFrom != nil)
+                let cached = stream != nil && snapshot.contains(position: target, duration: playback.duration)
+                frames.request(seconds: target, duration: playback.duration, waitForRest: scrubFrom != nil, cached: cached)
             } else {
                 frames.hide()
             }
@@ -720,6 +721,7 @@ struct PlayerView: View {
             guard !stoppedForDeletion else { return }
             if next != .active { cancelGestures() }
             if next == .background {
+                frames.releaseDecoders()
                 if let transfer { recover(transfer) }
                 if let mpv = playback.player.mpv, mpv.inPictureInPicture {
                     mpv.useBackgroundPiP()

@@ -91,13 +91,33 @@ extension FilmState {
     }
 }
 
+struct RecommendationOrder: Codable, Hashable {
+    var seed = 0
+    var exclude = Set<Int>()
+
+    func shuffled(excluding previous: Set<Int>) -> Self {
+        let next = (seed + Int.random(in: 1..<1_000_000) - 1) % 1_000_000 + 1
+        return Self(seed: next, exclude: previous)
+    }
+}
+
 struct BeachHome: Codable, Equatable {
     var continuing: [Film] = []
     var recent: [Film] = []
     var recommended: [Film] = []
+    // Older caches and the unseeded server Home response have no order metadata.
+    var recommendationOrder: RecommendationOrder?
+    var recommendationSeed: Int? { recommendationOrder?.seed }
 
     enum CodingKeys: String, CodingKey {
-        case continuing = "continueWatching", recent, recommended
+        case continuing = "continueWatching", recent, recommended, recommendationOrder
+    }
+}
+
+extension Array where Element == Film {
+    func demoting(_ previous: Set<Int>) -> [Film] {
+        guard !previous.isEmpty else { return self }
+        return filter { !previous.contains($0.id) } + filter { previous.contains($0.id) }
     }
 }
 
@@ -193,7 +213,24 @@ extension Peach {
         return try await daily(route, body: encoder.encode(request))
     }
 
-    func home() async throws -> BeachHome { try await daily("home") }
+    func home() async throws -> BeachHome {
+        let seed = Int.random(in: 1...1_000_000)
+        var result: BeachHome = try await daily("home", emby == nil ? [:] : ["seed": String(seed)])
+        if emby == nil {
+            // Legacy Home is unseeded. Keep it usable if the separate endpoint is unavailable.
+            do {
+                let page = try await recommendations(hidden: false, seed: seed, offset: 0)
+                result.recommended = page.items
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError { throw error }
+                result.recommendationOrder = nil
+                return result
+            }
+        }
+        result.recommendationOrder = RecommendationOrder(seed: seed)
+        return result
+    }
 
     func extras(id: Int) async throws -> FilmExtras {
         try await daily("detail-extras", ["id": String(id)])
@@ -226,9 +263,25 @@ extension Peach {
         return HistoryPage(items: rows, hasMore: true)
     }
 
-    func recommendations(hidden: Bool, seed: Int, offset: Int) async throws -> LibraryPage {
-        try await daily("recommendations", ["scope": hidden ? "hidden" : "all",
-            "seed": String(seed), "offset": String(offset), "limit": "20"])
+    func recommendations(hidden: Bool, seed: Int, offset: Int, exclude: Set<Int> = []) async throws -> LibraryPage {
+        var params = ["scope": hidden ? "hidden" : "all", "seed": String(seed),
+                      "offset": String(offset), "limit": "20"]
+        if !hidden && !exclude.isEmpty {
+            if emby != nil {
+                params["exclude"] = exclude.sorted().map(String.init).joined(separator: ",")
+            } else if offset < 40 {
+                // Reorder the same two pages locally on older servers. Later pages
+                // retain their original offsets even when the previous batch reappears.
+                params["offset"] = "0"
+                params["limit"] = String(max(40, offset + 20))
+                let page: LibraryPage = try await daily("recommendations", params)
+                let first = Array(page.items.prefix(40)).demoting(exclude)
+                let items = first + page.items.dropFirst(40)
+                return LibraryPage(items: Array(items.dropFirst(offset).prefix(20)),
+                                   hasMore: page.hasMore || items.count > offset + 20)
+            }
+        }
+        return try await daily("recommendations", params)
     }
 
     func setHidden(_ hidden: Bool, id: Int) async throws {

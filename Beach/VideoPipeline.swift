@@ -8,7 +8,7 @@ final class VideoPlayback: Sendable {
 
     init(feed: VideoFeed, wifiOnly: Bool = false) async throws {
         self.feed = feed
-        let listener = VideoLoopback(total: feed.total, mime: feed.mime) { try await feed.read($0, wifiOnly: wifiOnly) }
+        let listener = VideoLoopback(total: feed.total, mime: feed.mime) { try await feed.readRange($0, wifiOnly: wifiOnly) }
         server = listener
         url = try await listener.start()
     }

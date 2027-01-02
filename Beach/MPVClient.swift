@@ -32,6 +32,7 @@ public final class MPVClient: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.beach.mpv", qos: .userInitiated)
     private var handle: OpaquePointer?
     private var poll: DispatchSourceTimer?
+    private var pollIntervalMS = 100
     private var state = State()
     private var refreshTracks = true
     private var lastStats = Date.distantPast
@@ -42,6 +43,11 @@ public final class MPVClient: @unchecked Sendable {
     private var audioGap = AudioProgressGap()
 
     public func start(url: URL, options: [String: String], window: Int64?,
+                      update: @escaping @Sendable (State) -> Void) {
+        start(url: url, options: options, window: window, pollIntervalMS: 100, update: update)
+    }
+
+    public func start(url: URL, options: [String: String], window: Int64?, pollIntervalMS: Int,
                       update: @escaping @Sendable (State) -> Void) {
         queue.async { [self] in
             guard handle == nil, let core = mpv_create() else {
@@ -74,15 +80,29 @@ public final class MPVClient: @unchecked Sendable {
                 return
             }
             let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(10))
+            self.pollIntervalMS = max(1, pollIntervalMS)
+            poll = timer
+            schedulePoll()
             timer.setEventHandler { [weak self] in
                 guard let self, self.handle != nil else { return }
                 self.readEvents()
                 update(self.state)
                 if self.state.failed || self.state.ended { self.poll?.cancel() }
             }
-            poll = timer
             timer.resume()
+        }
+    }
+
+    private func schedulePoll() {
+        poll?.schedule(deadline: .now(), repeating: .milliseconds(pollIntervalMS),
+                       leeway: .milliseconds(min(10, pollIntervalMS / 10)))
+    }
+
+    /// A paused preview can stay warm without polling at display frequency.
+    public func idlePreview() {
+        queue.async { [self] in
+            guard handle != nil, pollIntervalMS < 100 else { return }
+            poll?.schedule(deadline: .now() + 1, repeating: .seconds(1))
         }
     }
 
@@ -105,7 +125,15 @@ public final class MPVClient: @unchecked Sendable {
 
     public func seek(_ seconds: Double, keyframes: Bool = false, id: UInt64 = 0) {
         guard seconds.isFinite else { return }
-        queue.async { [self] in pendingSeek = (max(0, seconds), keyframes, id) }
+        queue.async { [self] in
+            guard handle != nil, !state.failed, !state.ended else { return }
+            pendingSeek = (max(0, seconds), keyframes, id)
+            // The main player coalesces seeks until its regular clock sample.
+            // An offscreen reader already coalesces gestures before calling us.
+            guard pollIntervalMS < 100 else { return }
+            if state.ready { flushSeek() }
+            schedulePoll()
+        }
     }
 
     /// Only withdraw a seek that the poller has not sent to libmpv yet.
@@ -123,6 +151,8 @@ public final class MPVClient: @unchecked Sendable {
         queue.async { [self] in
             poll?.cancel()
             poll = nil
+            pendingSeek = nil
+            acceptedSeekID = nil
             if let handle { mpv_terminate_destroy(handle) }
             handle = nil
             completion()
@@ -146,6 +176,15 @@ public final class MPVClient: @unchecked Sendable {
     private func number(_ key: String) -> Double {
         guard let text = string(key), let value = Double(text), value.isFinite else { return 0 }
         return max(0, value)
+    }
+
+    private func flushSeek() {
+        guard let seek = pendingSeek else { return }
+        audioGap.reset()
+        pendingSeek = nil
+        let sent = command(["seek", String(seek.seconds), seek.keyframes ? "absolute+keyframes" : "absolute+exact"],
+                           id: seek.id)
+        if !sent && pollIntervalMS < 100 { state.failed = true }
     }
 
     private func readEvents() {
@@ -172,11 +211,8 @@ public final class MPVClient: @unchecked Sendable {
             }
         }
         guard state.ready, !state.failed, !state.ended else { return }
-        if let seek = pendingSeek {
-            audioGap.reset()
-            pendingSeek = nil
-            _ = command(["seek", String(seek.seconds), seek.keyframes ? "absolute+keyframes" : "absolute+exact"],
-                        id: seek.id)
+        if pendingSeek != nil {
+            flushSeek()
             return
         }
         state.ended = string("eof-reached") == "yes"

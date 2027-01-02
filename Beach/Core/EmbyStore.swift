@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 #if canImport(CryptoKit)
 import CryptoKit
 #endif
@@ -497,7 +498,9 @@ actor EmbyStore {
     var stopping: [UUID: (item: String, task: Task<Void, Error>)] = [:]
     var cancelMediaRequests: [UUID: (isolated EmbyStore) -> Void] = [:]
     var searchText: [Int: String] = [:]
-    var ranking: (seed: Int, hidden: Bool, related: Int?, follows: [BeachFollow], rows: [(Int,String)])?
+    var dailyRecommendationSeed: Int?
+    var ranking: (seed: Int, hidden: Bool, related: Int?, follows: [BeachFollow], exclude: Set<Int>,
+                  rows: [(Int,String)])?
     private var reconciled: Date?
     var reviews: [String:(Int,String?)] = [:]
     var generation = 0 {
@@ -507,7 +510,29 @@ actor EmbyStore {
     var lastIndex: Date?
     var activeSync = false
     var erased = false
-    var indexRevision = 0
+    // SwiftUI must see an index replacement even before the next Home request completes.
+    // The store is the only writer. Views can read the revision synchronously.
+    @Observable fileprivate final class IndexRevision: @unchecked Sendable {
+        private let lock = NSLock()
+        @ObservationIgnored private var count = 0
+
+        var value: Int {
+            get {
+                access(keyPath: \.value)
+                return lock.withLock { count }
+            }
+            set {
+                withMutation(keyPath: \.value) { lock.withLock { count = newValue } }
+            }
+        }
+    }
+
+    private nonisolated let observedIndex = IndexRevision()
+    nonisolated var currentIndexRevision: Int { observedIndex.value }
+    var indexRevision: Int {
+        get { currentIndexRevision }
+        set { observedIndex.value = newValue }
+    }
 
     init(account: EmbyAccount, helper: Connection? = nil, api: EmbyClient? = nil, directory: URL? = nil) {
         self.account = account

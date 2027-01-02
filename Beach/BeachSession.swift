@@ -309,7 +309,39 @@ final class BeachSession {
         let id: Int
         let hidden: Bool
     }
-    var recommendationChange: RecommendationChange?
+    var recommendationChange: RecommendationChange? {
+        didSet { homeRequest = UUID() }
+    }
+
+    // A refresh, index replacement or shuffle can finish after another has started.
+    @ObservationIgnored private var homeRequest = UUID()
+
+    private func beginHomeRequest() -> UUID {
+        homeRequest = UUID()
+        return homeRequest
+    }
+
+    private func currentHomeRequest(_ request: UUID) -> Bool {
+        request == homeRequest && !erased && !Task.isCancelled
+    }
+
+    func shuffleRecommendations(from order: RecommendationOrder?, excluding previous: Set<Int>) async {
+        guard let home, home.recommendationOrder == order, !erased, !Task.isCancelled else { return }
+        let request = beginHomeRequest()
+        let next = (order ?? RecommendationOrder()).shuffled(excluding: previous)
+        do {
+            let page = try await client.recommendations(hidden: false, seed: next.seed, offset: 0, exclude: next.exclude)
+            let items = await queue.overlay(page.items)
+            guard currentHomeRequest(request), !items.isEmpty,
+                  var updated = self.home, updated.recommendationOrder == order else { return }
+            updated.recommendationOrder = next
+            updated.recommended = items
+            self.home = updated
+            await cache.writeHome(updated)
+        } catch {
+            if currentHomeRequest(request) { notice = readableError(error) }
+        }
+    }
 
     func setHidden(_ hidden: Bool, film: Film) async {
         do {
@@ -354,11 +386,17 @@ final class BeachSession {
     }
 
     func start() async {
+        let request = beginHomeRequest()
         if let home {
-            self.home = await receivedHome(home)
+            guard await acceptHome(home, request: request, refreshing: false) else { return }
             await synchronize()
         } else {
-            if let cached = await cache.readHome() { home = await queue.overlay(cached) }
+            if let cached = await cache.readHome() {
+                let current = await queue.overlay(cached)
+                guard currentHomeRequest(request) else { return }
+                home = current
+            }
+            guard currentHomeRequest(request) else { return }
             await refresh()
         }
         if client.emby != nil {
@@ -366,32 +404,36 @@ final class BeachSession {
         }
     }
 
-    private func receivedHome(_ fresh: BeachHome) async -> BeachHome {
-        guard client.emby == nil else { return await queue.overlay(fresh, save: true) }
-        let current = await queue.receivedHome(fresh)
-        guard !erased, !Task.isCancelled else { return current }
-        // Already-visible history rows may outlive a failed page refresh.
-        // Keep server fields separate from equal-version optimistic edits.
-        for film in fresh.continuing + fresh.recent + fresh.recommended {
-            homeStates[film.id] = homeStates[film.id]?.merging(film.state) ?? film.state
+    private func acceptHome(_ fresh: BeachHome, request: UUID, refreshing: Bool) async -> Bool {
+        let batch = await queue.prepareHome(fresh, recordServerStates: client.emby == nil)
+        guard currentHomeRequest(request) else { return false }
+        if client.emby == nil {
+            // Already-visible history rows may outlive a failed page refresh.
+            // Keep server fields separate from equal-version optimistic edits.
+            for film in fresh.continuing + fresh.recent + fresh.recommended {
+                homeStates[film.id] = homeStates[film.id]?.merging(film.state) ?? film.state
+            }
         }
-        return current
+        home = batch.visible
+        if refreshing {
+            homeError = nil
+            revision += 1
+        }
+        await cache.writeHome(batch.snapshot)
+        return currentHomeRequest(request)
     }
 
     func refresh() async {
         guard !loadingHome, !erased else { return }
         loadingHome = true
         defer { loadingHome = false }
+        let request = beginHomeRequest()
         let needsFirstPage = home == nil
-        if !needsFirstPage { await synchronize() }
+        if !needsFirstPage { await synchronize(refreshingHome: true) }
+        guard currentHomeRequest(request) else { return }
         do {
             let fresh = try await client.home()
-            guard !erased, !Task.isCancelled else { return }
-            let current = await receivedHome(fresh)
-            guard !erased, !Task.isCancelled else { return }
-            home = current
-            homeError = nil
-            revision += 1
+            guard currentHomeRequest(request), await acceptHome(fresh, request: request, refreshing: true) else { return }
             if let store = client.emby, indexing == nil {
                 indexingEmby = true
                 indexing = Task { [weak self] in
@@ -414,7 +456,7 @@ final class BeachSession {
                 }
             }
         } catch {
-            if !Task.isCancelled { homeError = readableError(error) }
+            if currentHomeRequest(request) { homeError = readableError(error) }
         }
         if needsFirstPage { await synchronize() }
     }
@@ -580,7 +622,7 @@ final class BeachSession {
         home = current
     }
 
-    func synchronize() async {
+    func synchronize(refreshingHome: Bool = false) async {
         guard !erased else { return }
         guard !syncing else { syncAgain = true; return }
         syncing = true
@@ -607,7 +649,8 @@ final class BeachSession {
                 guard !erased, !Task.isCancelled else { return }
                 if !changed.isEmpty {
                     for film in changed { rememberSelection(film) }
-                    await replaceHome()
+                    // The calling refresh already owns a request and will fetch Home next.
+                    if !refreshingHome { await replaceHome() }
                 }
                 guard !erased, !Task.isCancelled else { return }
                 pending += await store.pendingCount
@@ -847,10 +890,11 @@ final class BeachSession {
     }
 
     private func replaceHome() async {
-        guard !erased, let fresh = try? await client.home(), !Task.isCancelled else { return }
+        let request = beginHomeRequest()
+        guard !erased, let fresh = try? await client.home(), currentHomeRequest(request) else { return }
         home = fresh
-        await cache.writeHome(fresh)
         revision += 1
+        await cache.writeHome(fresh)
     }
 
     func reindex() async {
@@ -858,6 +902,7 @@ final class BeachSession {
         indexing?.cancel()
         await indexing?.value
         indexing = nil
+        homeRequest = UUID()
         home = nil
         states.removeAll()
         corrections.removeAll()

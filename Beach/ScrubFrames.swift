@@ -52,12 +52,16 @@ final class ScrubFrames: ObservableObject {
     private var preferFallback = false
     private var duration: Double = 0
     private var pending: Task<Void, Never>?
+    private var gesture = ScrubPreviewPolicy.Warmup()
+    private var targetCached = false
     private var warmup: Task<Void, Never>?
     private var refine: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
+    private var idle: Task<Void, Never>?
     private var warning: AnyCancellable?
     private var target: Double?
-    private var moved = false
+    private var keyframeAttempt: Double?
+    private var pendingSeek: (time: Double, precise: Bool)?
     private var settled = false
     private var waitForRest = false
     private var serial = 0
@@ -75,11 +79,7 @@ final class ScrubFrames: ObservableObject {
     init() {
         warning = NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
             .sink { [weak self] _ in
-                Task { @MainActor in
-                    self?.hide()
-                    self?.frames.removeAll()
-                    self?.discardNative()
-                }
+                Task { @MainActor in self?.releaseDecoders() }
             }
     }
 
@@ -91,12 +91,17 @@ final class ScrubFrames: ObservableObject {
         self.url = url
     }
 
-    func request(seconds: Double, duration: Double, waitForRest: Bool = false) {
+    func request(seconds: Double, duration: Double, waitForRest: Bool = false, cached: Bool = false) {
         guard url != nil, seconds.isFinite, duration.isFinite, duration > 0 else { return }
-        let began = target == nil
+        idle?.cancel()
+        idle = nil
         let time = min(max(0, seconds), max(0, duration - 0.05))
-        guard target != time || self.waitForRest != waitForRest else { return }
-        moved = !began
+        guard target != time || self.waitForRest != waitForRest || targetCached != cached else { return }
+        targetCached = cached
+        let deadline = gesture.waitUntil(cached: cached)
+        // A slow exact refinement should never hold up a new fast seek.
+        if pendingSeek?.precise == true { cancelRead() }
+        keyframeAttempt = nil
         self.waitForRest = waitForRest
         self.duration = duration
         target = time
@@ -111,20 +116,28 @@ final class ScrubFrames: ObservableObject {
             frames.append(cached)
             show(cached)
         }
-        // A quick seek needs no decoder. Moving the finger does not restart this delay.
-        if began && !waitForRest {
-            warmup = Task { [weak self] in
-                do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
-                guard let self, !Task.isCancelled, self.target != nil else { return }
-                self.warmup = nil
-                self.pump()
+        // Cache hits bypass the wait only for this target, even on the first frame.
+        if let deadline, !waitForRest {
+            if warmup == nil {
+                warmup = Task { [weak self] in
+                    do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+                    guard let self, !Task.isCancelled, self.target != nil else { return }
+                    self.warmup = nil
+                    self.pump()
+                }
             }
-        } else { pump() }
+        } else {
+            warmup?.cancel()
+            warmup = nil
+            pump()
+        }
         refine = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
             guard let self, !Task.isCancelled, self.target == time else { return }
             self.settled = true
-            // Never starve the first image by cancelling every time input slows.
+            // While moving, let the first keyframe finish. Once settled, supersede
+            // a seek that is still waiting for a different target.
+            if let seek = self.pendingSeek, seek.time != time { self.cancelRead() }
             self.pump()
         }
     }
@@ -143,8 +156,18 @@ final class ScrubFrames: ObservableObject {
         guard warmup == nil, pending == nil, let time = target, let url else { return }
         // On a picture swipe, moving between targets must not start another decoder read.
         guard thumbnail != nil || !waitForRest || settled else { return }
-        let settledTolerance = showingKeyframe ? 0.0 : 0.04
-        if let displayedTime, abs(displayedTime - time) <= (settled ? settledTolerance : 0.25) { return }
+        let precise: Bool
+        if thumbnail == nil && preferFallback {
+            let seek = ScrubPreviewPolicy.seek(target: time, settled: settled, attempted: keyframeAttempt,
+                                               displayed: displayedTime)
+            guard seek != .skip else { return }
+            precise = seek == .exact
+            pendingSeek = (time, precise)
+            if !precise { keyframeAttempt = time }
+        } else {
+            if let displayedTime, abs(displayedTime - time) <= (settled ? 0.04 : 0.25) { return }
+            precise = thumbnail == nil && settled
+        }
         if preferFallback {
             if thumbnail != nil {
                 if gridFallback == nil { gridFallback = VLCScrubReader(url: url, direct: direct, userAgent: userAgent) }
@@ -157,8 +180,6 @@ final class ScrubFrames: ObservableObject {
             }
         }
         let useFallback = preferFallback
-        // A stationary press and short clips need only one exact MPV read.
-        let precise = thumbnail == nil && (settled || (useFallback && (!moved || duration < 30)))
         let radius = thumbnail == nil ? min(8, max(0.5, duration / 250)) : min(2, duration / 10)
         let tolerance = precise ? CMTime.zero : CMTime(seconds: radius, preferredTimescale: 600)
         serial &+= 1
@@ -182,11 +203,12 @@ final class ScrubFrames: ObservableObject {
             guard let self, !Task.isCancelled, self.serial == ticket else { return }
             self.complete(result, time: time, precise: precise, usedFallback: useFallback)
         }
-        let limit = useFallback ? 6 : (thumbnail == nil ? 3 : 7)
+        let limit: Duration = useFallback ? .seconds(6) : (thumbnail == nil ? .milliseconds(1250) : .seconds(7))
         timeout = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(limit)) } catch { return }
-            guard let self, self.serial == ticket else { return }
+            do { try await Task.sleep(for: limit) } catch { return }
+            guard let self, !Task.isCancelled, self.serial == ticket else { return }
             self.cancelRead()
+            self.stopFallback()
             self.complete(nil, time: time, precise: precise, usedFallback: useFallback)
         }
     }
@@ -195,6 +217,7 @@ final class ScrubFrames: ObservableObject {
         timeout?.cancel()
         timeout = nil
         pending = nil
+        pendingSeek = nil
         guard let latest = target else { return }
         if let completion = thumbnail {
             if frame == nil && !usedFallback {
@@ -255,8 +278,6 @@ final class ScrubFrames: ObservableObject {
 
     private func cancelRead() {
         serial &+= 1
-        warmup?.cancel()
-        warmup = nil
         timeout?.cancel()
         timeout = nil
         if let pending {
@@ -264,13 +285,22 @@ final class ScrubFrames: ObservableObject {
             nativeDrain.cancel(pending, native: !preferFallback)
         }
         pending = nil
-        fallback?.stop()
-        fallback = nil
+        pendingSeek = nil
         gridFallback?.stop()
         gridFallback = nil
     }
 
+    private func stopFallback() {
+        fallback?.stop()
+        fallback = nil
+    }
+
     func hide() {
+        idle?.cancel()
+        idle = nil
+        gesture = ScrubPreviewPolicy.Warmup()
+        warmup?.cancel()
+        warmup = nil
         cancelRead()
         let completion = thumbnail
         thumbnail = nil
@@ -279,21 +309,38 @@ final class ScrubFrames: ObservableObject {
         image = nil
         displayedTime = nil
         showingKeyframe = false
+        keyframeAttempt = nil
         target = nil
         unavailable = false
+        if let url, native != nil || fallback != nil, let delay = ScrubPreviewPolicy.idleTimeout(for: url) {
+            idle = Task { [weak self] in
+                do { try await Task.sleep(for: delay) } catch { return }
+                guard let self, !Task.isCancelled, self.target == nil else { return }
+                self.discardNative()
+                self.stopFallback()
+                self.idle = nil
+            }
+        }
         completion?(nil)
+    }
+
+    func releaseDecoders() {
+        hide()
+        idle?.cancel()
+        idle = nil
+        frames.removeAll()
+        discardNative()
+        stopFallback()
     }
 
     func reset(completion: (@MainActor () -> Void)? = nil) {
         let cancelledWarmup = warmup
         let cancelledRefine = refine
-        hide()
-        frames.removeAll()
-        discardNative()
+        releaseDecoders()
         url = nil
         userAgent = nil
         guard let completion else { return }
-        // hide() detaches both fallbacks. Their drain chains also cover stops
+        // Both fallback drain chains also cover stops
         // initiated earlier by cancellation, timeouts, or a failed read.
         var remaining = 3
         let finished: @MainActor () -> Void = {

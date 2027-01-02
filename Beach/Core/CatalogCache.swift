@@ -71,9 +71,10 @@ actor CatalogCache {
     }
 
     func writeHome(_ home: BeachHome) {
-        let safe = BeachHome(continuing: home.continuing.filter(\.canCache),
-                             recent: home.recent.filter(\.canCache),
-                             recommended: home.recommended.filter(\.canCache))
+        var safe = home
+        safe.continuing = home.continuing.filter(\.canCache)
+        safe.recent = home.recent.filter(\.canCache)
+        safe.recommended = home.recommended.filter(\.canCache)
         guard !Task.isCancelled, let data = try? JSONEncoder().encode(safe) else { return }
         let previous = artworkKeys()
         try? persist(data, at: homeFile)

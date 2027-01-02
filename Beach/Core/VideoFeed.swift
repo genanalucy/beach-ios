@@ -4,6 +4,12 @@ struct VideoSnapshot: Equatable {
     var ranges: [Range<Double>] = []
     var downloaded: Int64 = 0
 
+    func contains(position: Double, duration: Double) -> Bool {
+        guard duration.isFinite, duration > 0, position.isFinite else { return false }
+        let fraction = min(position / duration, 1.0.nextDown)
+        return ranges.contains { $0.contains(fraction) }
+    }
+
     func ahead(position: Double, duration: Double) -> Double {
         guard duration > 0, let range = ranges.first(where: { $0.contains(position / duration) }) else { return 0 }
         return max(0, range.upperBound * duration - position)
@@ -112,6 +118,28 @@ actor VideoFeed {
         // An index fetched before the header may belong to the replacement.
         stop()
         try? await disk?.remove(namespace: namespace, key: key)
+    }
+
+    // The loopback streams one block at a time, including partial first/last blocks.
+    func readRange(_ range: Range<Int64>, wifiOnly: Bool = false) async throws -> Data {
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
+        let base = range.lowerBound / VideoDisk.chunkSize * VideoDisk.chunkSize
+        guard range.lowerBound >= 0, !range.isEmpty, range.upperBound <= total,
+              range.upperBound - base <= VideoDisk.chunkSize else { throw URLError(.badURL) }
+        let size = min(VideoDisk.chunkSize, total - base)
+        if range.count == size { return try await read(base, wifiOnly: wifiOnly) }
+        if let disk, pending[base] == nil, staging[base] == nil,
+           let part = await disk.readSlice(namespace: namespace, key: key, offset: base, range: range, version: version) {
+            try Task.checkCancellation()
+            guard !closed else { throw CancellationError() }
+            return part
+        }
+        // Keep misses and in-flight reads on the shared, version-checked transfer.
+        let bytes = try await read(base, wifiOnly: wifiOnly)
+        guard bytes.count == size else { throw URLError(.cannotDecodeRawData) }
+        let start = bytes.startIndex + Int(range.lowerBound - base)
+        return bytes[start..<(start + range.count)]
     }
 
     func read(_ offset: Int64, speculative: Bool = false, wifiOnly: Bool = false) async throws -> Data {

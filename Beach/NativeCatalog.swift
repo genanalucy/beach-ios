@@ -15,7 +15,6 @@ private struct AccountCatalog: View {
     @State private var layout: HomeLayout
     @State private var editing = false
     @State private var changing = false
-    @State private var seed = 0
     @AppStorage("beach.home.heroMode") private var heroMode = "latest"
     @State private var heroSeed = Int.random(in: 1...1_000_000)
     @State private var showTop = false
@@ -57,8 +56,7 @@ private struct AccountCatalog: View {
                 layout = updated
             }
         }
-        .onChange(of: session.revision) { _, _ in
-            seed = 0
+        .onChange(of: session.revision, initial: true) { _, _ in
             heroSeed = Int.random(in: 1...1_000_000)
         }
         .onChange(of: heroMode) { _, mode in
@@ -130,7 +128,7 @@ private struct AccountCatalog: View {
         switch row.id {
         case .hero:
             if let home = session.home {
-                HomeFilms(row: row, home: home, seed: seed, heroMode: heroMode, heroSeed: heroSeed,
+                HomeFilms(row: row, home: home, heroMode: heroMode, heroSeed: heroSeed,
                           changing: changing, shuffle: shuffle, immersiveTop: immersiveHero)
                     .id(row)
             }
@@ -138,26 +136,18 @@ private struct AccountCatalog: View {
             if session.home != nil { DiscoverWalls() }
         case .continuing, .recent, .recommended:
             if let home = session.home {
-                HomeFilms(row: row, home: home, seed: seed, heroMode: heroMode, heroSeed: heroSeed,
+                HomeFilms(row: row, home: home, heroMode: heroMode, heroSeed: heroSeed,
                           changing: changing, shuffle: shuffle, immersiveTop: false)
                     .id(row)
             }
         }
     }
 
-    private func shuffle() async {
+    private func shuffle(_ order: RecommendationOrder?, _ previous: Set<Int>) async {
+        guard !changing else { return }
         changing = true
         defer { changing = false }
-        let next = Int.random(in: 1...1_000_000)
-        let revision = session.revision
-        do {
-            let page = try await session.client.recommendations(hidden: false, seed: next, offset: 0)
-            let items = await session.queue.overlay(page.items)
-            guard revision == session.revision, !items.isEmpty else { return }
-            seed = next
-            session.home?.recommended = items
-            if let home = session.home { await session.cache.writeHome(home) }
-        } catch { session.notice = readableError(error) }
+        await session.shuffleRecommendations(from: order, excluding: previous)
     }
 }
 
@@ -190,13 +180,12 @@ private struct HomeFilms: View {
     @Environment(BeachSession.self) private var session
     let row: HomeLayout.Row
     let home: BeachHome
-    let seed: Int
     let heroMode: String
     let heroSeed: Int
     let changing: Bool
-    let shuffle: () async -> Void
+    let shuffle: (RecommendationOrder?, Set<Int>) async -> Void
     let immersiveTop: Bool
-    @State private var queried: [Film]?
+    @State private var queried: (films: [Film], key: QueryKey)?
     @State private var libraryName: String?
     @State private var failure: String?
     @State private var attempt = 0
@@ -208,16 +197,35 @@ private struct HomeFilms: View {
         return row.needsQuery || row.usesIndex(emby: session.client.emby != nil)
     }
 
-    private var queryKey: String {
-        if row.id == .hero {
-            return "\(session.historyRevision)/hero/\(heroMode)/\(heroSeed)/\(attempt)"
-        }
-        guard needsQuery else { return "" }
-        return "\(session.historyRevision)/\(row.source == .recommended ? seed : 0)/\(attempt)"
+    private struct QueryKey: Equatable {
+        let revision: String
+        let indexRevision: Int?
+        let order: RecommendationOrder?
+        let heroMode: String
+        let heroSeed: Int
+        let attempt: Int
+    }
+
+    private var queryKey: QueryKey? {
+        guard needsQuery else { return nil }
+        return QueryKey(revision: session.historyRevision,
+                        indexRevision: session.client.emby?.currentIndexRevision,
+                        order: row.source == .recommended ? home.recommendationOrder : nil,
+                        heroMode: row.id == .hero ? heroMode : "", heroSeed: row.id == .hero ? heroSeed : 0,
+                        attempt: attempt)
+    }
+
+    private var displayedOrder: RecommendationOrder? {
+        needsQuery ? queried?.key.order : home.recommendationOrder
+    }
+
+    private var waitingForIndex: Bool {
+        guard let store = session.client.emby, row.usesIndex(emby: true) else { return false }
+        return queried?.key.indexRevision != store.currentIndexRevision
     }
 
     private var items: [Film]? {
-        if needsQuery { return queried }
+        if needsQuery { return queried?.films }
         let films: [Film]
         switch row.source {
         case .continuing: films = home.continuing
@@ -262,6 +270,9 @@ private struct HomeFilms: View {
             }
         }
         .task(id: queryKey) { await load() }
+        .onChange(of: session.recommendationChange) { _, _ in
+            if row.source == .recommended && needsQuery { attempt += 1 }
+        }
     }
 
     private var header: some View {
@@ -286,24 +297,31 @@ private struct HomeFilms: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(waitingForIndex || (row.source == .recommended && items == nil))
             .accessibilityAddTraits(.isHeader)
             if row.source == .recommended {
                 Spacer(minLength: 6)
                 if changing { ProgressView() }
-                Button("换一批", systemImage: "shuffle") { Task { await shuffle() } }
-                    .font(.subheadline).disabled(changing)
+                Button("换一批", systemImage: "shuffle") {
+                    let order = displayedOrder
+                    let previous = Set((items ?? []).map(\.id))
+                    Task { await shuffle(order, previous) }
+                }
+                .font(.subheadline)
+                .disabled(changing || waitingForIndex || items == nil || displayedOrder != home.recommendationOrder)
             }
         }.padding(.horizontal)
     }
 
     @ViewBuilder
     private var destination: some View {
+        let order = displayedOrder ?? RecommendationOrder()
         if row.usesIndex(emby: session.client.emby != nil) {
-            HomeLibrary(row: row, seed: seed)
+            HomeLibrary(row: row, order: order)
         } else {
             switch row.source {
             case .continuing: WatchHistory(scope: "unfinished")
-            case .recommended: RecommendationLibrary(hidden: false, initialSeed: seed)
+            case .recommended: RecommendationLibrary(hidden: false, initialOrder: order, sort: row.sort)
             case .favorite, .later, .recent:
                 BrowseFilms(scope: row.source.scope, initialFilters: row.browseFilters)
             }
@@ -312,7 +330,12 @@ private struct HomeFilms: View {
 
     private func load() async {
         failure = nil
-        guard needsQuery else { return }
+        guard let key = queryKey else { return }
+        let order = key.order ?? RecommendationOrder()
+        func isCurrent() -> Bool {
+            !Task.isCancelled && !session.erased && queryKey == key &&
+                (row.source != .recommended || session.home?.recommendationOrder == key.order)
+        }
         do {
             let films: [Film]
             if let store = session.client.emby {
@@ -321,9 +344,9 @@ private struct HomeFilms: View {
                 if row.id == .hero && heroMode == "random" {
                     films = try await store.randomHeroFilms(row, seed: heroSeed)
                 } else {
-                    films = try await store.homeFilms(row, seed: seed)
+                    films = try await store.homeFilms(row, seed: order.seed, exclude: order.exclude, preview: true)
                 }
-                try Task.checkCancellation()
+                guard isCurrent() else { return }
                 libraryName = name
             } else {
                 guard !row.usesLibrary else { throw BeachError("当前媒体库不可用") }
@@ -335,12 +358,13 @@ private struct HomeFilms: View {
                 default: films = overlay
                 }
             }
-            try Task.checkCancellation()
-            queried = row.id == .hero && heroMode == "random"
+            guard isCurrent() else { return }
+            let preview = row.id == .hero && heroMode == "random"
                 ? CatalogPresentation.randomHero(films, seed: heroSeed)
                 : row.preview(films)
+            queried = (preview, key)
         } catch {
-            if !Task.isCancelled { failure = readableError(error) }
+            if isCurrent() { failure = readableError(error) }
         }
     }
 }
@@ -348,7 +372,7 @@ private struct HomeFilms: View {
 private struct HomeLibrary: View {
     @Environment(BeachSession.self) private var session
     let row: HomeLayout.Row
-    let seed: Int
+    @State var order: RecommendationOrder
     @State private var films: [Film]?
     @State private var failure: String?
 
@@ -373,7 +397,7 @@ private struct HomeLibrary: View {
         failure = nil
         do {
             guard let store = session.client.emby else { throw BeachError("当前媒体库不可用") }
-            let results = try await store.homeFilms(row, seed: seed)
+            let results = try await store.homeFilms(row, seed: order.seed, exclude: order.exclude)
             try Task.checkCancellation()
             films = results
         } catch {
@@ -398,6 +422,7 @@ struct FilmGrid: View {
     var hidden = false
     var showReleaseDate = false
     var home = false
+    var visibility: ((Int, Bool) -> Void)?
 
     private var columns: [GridItem] {
         home ? homePosterColumns(widthClass: widthClass, typeSize: typeSize) : posterColumns
@@ -408,6 +433,8 @@ struct FilmGrid: View {
             ForEach(films) { film in
                 FilmCard(film: film, recommendation: recommendation, hidden: hidden,
                          showReleaseDate: showReleaseDate, showCode: home)
+                    .onAppear { visibility?(film.id, true) }
+                    .onDisappear { visibility?(film.id, false) }
             }
         }.padding(.horizontal)
     }

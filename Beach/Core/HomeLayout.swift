@@ -71,6 +71,14 @@ struct HomeLayout: Codable, Equatable {
                 return self == .newest ? a > b : a < b
             }
         }
+
+        // Select by seed first. Sorting across page boundaries would change the shelf.
+        func recommendationPages(_ films: [Film]) -> [Film] {
+            guard self != .original else { return films }
+            return stride(from: 0, to: films.count, by: 20).flatMap { start in
+                order(Array(films.dropFirst(start).prefix(20)))
+            }
+        }
     }
 
     struct Row: Codable, Identifiable, Hashable {
@@ -219,7 +227,7 @@ extension EmbyStore {
         return CatalogPresentation.randomHero(matching, seed: seed)
     }
 
-    func homeFilms(_ row: HomeLayout.Row, seed: Int) throws -> [Film] {
+    func homeFilms(_ row: HomeLayout.Row, seed: Int, exclude: Set<Int> = [], preview: Bool = false) throws -> [Film] {
         guard !erased, !Task.isCancelled else { throw CancellationError() }
         if row.usesLibrary && !selectedLibraries().contains(where: { $0.id == row.libraryID }) {
             throw BeachError("媒体库已不可用，请在编辑首页中重新选择。")
@@ -229,13 +237,46 @@ extension EmbyStore {
         case .continuing:
             films = viewed().filter { $0.state.resume != nil }
         case .recommended:
-            films = suggestions(seed: seed, limit: cards.count, offset: 0).items
+            films = suggestions(seed: seed, limit: cards.count, offset: 0, exclude: exclude).items
         case .favorite, .later, .recent:
             return row.sort.order(filter(row.arguments))
         }
         let matching = row.usesLibrary ? films.filter { film in
             groups[film.id]?.contains(where: { $0.library.id == row.libraryID }) == true
         } : films
+        if row.source == .recommended {
+            return row.sort.recommendationPages(preview ? Array(matching.prefix(20)) : matching)
+        }
         return row.sort.order(matching)
+    }
+}
+
+struct RecommendationPages {
+    let order: RecommendationOrder
+    let sort: HomeLayout.Sort
+    let generation = UUID()
+    private(set) var films: [Film] = []
+    private(set) var offset = 0
+    private(set) var more = false
+
+    init(order: RecommendationOrder, sort: HomeLayout.Sort) {
+        self.order = order
+        self.sort = sort
+    }
+
+    mutating func restart(order: RecommendationOrder? = nil) {
+        // Hiding even one film can pull an unseen film into the reordered first 40.
+        self = Self(order: order ?? self.order, sort: sort)
+    }
+
+    mutating func receive(_ page: LibraryPage, reset: Bool = false) {
+        if reset {
+            films.removeAll()
+            offset = 0
+        }
+        var seen = Set(films.map(\.id))
+        films += sort.recommendationPages(page.items).filter { seen.insert($0.id).inserted }
+        offset += page.items.count
+        more = page.hasMore && !page.items.isEmpty
     }
 }
