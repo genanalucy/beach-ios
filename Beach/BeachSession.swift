@@ -310,37 +310,89 @@ final class BeachSession {
         let hidden: Bool
     }
     var recommendationChange: RecommendationChange? {
-        didSet { homeRequest = UUID() }
+        didSet { homeRequest = nil }
     }
 
-    // A refresh, index replacement or shuffle can finish after another has started.
-    @ObservationIgnored private var homeRequest = UUID()
+    private enum HomeUpdate {
+        case refresh, replace, pull, shuffle
+        var isRotation: Bool { self == .pull || self == .shuffle }
+    }
+    private struct HomeRequest {
+        let id = UUID()
+        let update: HomeUpdate
+        var deferred: HomeUpdate?
+    }
+    @ObservationIgnored private var homeRequest: HomeRequest?
+    // A disk snapshot can be visible before this session accepts its first live batch.
+    @ObservationIgnored private var committedRecommendationOrder: RecommendationOrder?
+    // Never feed pending watched-time deltas back into the queue as server data.
+    @ObservationIgnored private var homeSnapshot: BeachHome?
 
-    private func beginHomeRequest() -> UUID {
-        homeRequest = UUID()
-        return homeRequest
+    private func updateHome(_ update: HomeUpdate, perform: (UUID) async -> Void) async {
+        guard !erased, !Task.isCancelled else { return }
+        // A passive request cannot take ownership from a pull or shuffle. One full
+        // refresh also covers any index replacements that arrived during the rotation.
+        if homeRequest?.update.isRotation == true, !update.isRotation {
+            if homeRequest?.deferred != .refresh { homeRequest?.deferred = update }
+            return
+        }
+        if update == .refresh, homeRequest?.update == .refresh { return }
+        var request = HomeRequest(update: update, deferred: homeRequest?.deferred)
+        // A shuffle only writes recommendations. Replay the displaced Home load
+        // against the committed order so Recent and Continue Watching catch up.
+        if update == .shuffle, let active = homeRequest, !active.update.isRotation {
+            request.deferred = active.update
+        }
+        homeRequest = request
+        await perform(request.id)
+        guard homeRequest?.id == request.id else { return }
+        let deferred = homeRequest?.deferred
+        homeRequest = nil
+        if let deferred { await loadHome(deferred, afterRotation: true) }
     }
 
     private func currentHomeRequest(_ request: UUID) -> Bool {
-        request == homeRequest && !erased && !Task.isCancelled
+        request == homeRequest?.id && !erased && !Task.isCancelled
     }
 
     func shuffleRecommendations(from order: RecommendationOrder?, excluding previous: Set<Int>) async {
         guard let home, home.recommendationOrder == order, !erased, !Task.isCancelled else { return }
-        let request = beginHomeRequest()
         let next = (order ?? RecommendationOrder()).shuffled(excluding: previous)
+        await updateHome(.shuffle) { request in
+            await shuffleRecommendations(from: order, to: next, request: request)
+        }
+    }
+
+    private func shuffleRecommendations(from order: RecommendationOrder?, to next: RecommendationOrder,
+                                        request: UUID) async {
         do {
             let page = try await client.recommendations(hidden: false, seed: next.seed, offset: 0, exclude: next.exclude)
-            let items = await queue.overlay(page.items)
-            guard currentHomeRequest(request), !items.isEmpty,
+            let batch = await queue.prepareRecommendations(page.items)
+            guard currentHomeRequest(request), !batch.visible.isEmpty,
                   var updated = self.home, updated.recommendationOrder == order else { return }
             updated.recommendationOrder = next
-            updated.recommended = items
+            updated.recommended = batch.visible
+            committedRecommendationOrder = next
             self.home = updated
-            await cache.writeHome(updated)
+            await saveRecommendations(batch.snapshot, order: next)
         } catch {
             if currentHomeRequest(request) { notice = readableError(error) }
         }
+    }
+
+    private func saveRecommendations(_ films: [Film], order: RecommendationOrder?) async {
+        guard var snapshot = client.emby == nil ? homeSnapshot : home else { return }
+        snapshot.recommendationOrder = order
+        snapshot.recommended = films
+        homeSnapshot = snapshot
+        if client.emby == nil { await cache.writeRecommendations(snapshot) }
+        else { await cache.writeHome(snapshot) }
+    }
+
+    private func removeRecommendation(_ id: Int) async {
+        home?.recommended.removeAll { $0.id == id }
+        guard let snapshot = homeSnapshot else { return }
+        await saveRecommendations(snapshot.recommended.filter { $0.id != id }, order: snapshot.recommendationOrder)
     }
 
     func setHidden(_ hidden: Bool, film: Film) async {
@@ -348,10 +400,8 @@ final class BeachSession {
             try await client.setHidden(hidden, id: film.id)
             guard !erased, !Task.isCancelled else { return }
             recommendationChange = RecommendationChange(id: film.id, hidden: hidden)
-            if hidden {
-                home?.recommended.removeAll { $0.id == film.id }
-                if let home { await cache.writeHome(home) }
-            } else { await refresh() }
+            if hidden { await removeRecommendation(film.id) }
+            else { await refresh() }
         } catch { if !erased, !Task.isCancelled, !(error is CancellationError) { notice = readableError(error) } }
     }
     private var playlistIDs: [Int: Int] = [:]
@@ -363,7 +413,6 @@ final class BeachSession {
     // The evictable home cache may disappear while an offline edit is pending.
     @ObservationIgnored private var continuingBeforeEdits: [Film]?
     private var corrections: [Int: Film] = [:]
-    private var loadingHome = false
     private var indexing: Task<Void,Never>?
     var indexingEmby = false
     private var selections: [Int:Film] = [:]
@@ -383,10 +432,16 @@ final class BeachSession {
         self.cache = catalog
         self.queue = DailyQueue(namespace: namespace, cache: catalog)
         self.home = home
+        homeSnapshot = home
+        committedRecommendationOrder = home?.recommendationOrder
     }
 
     func start() async {
-        let request = beginHomeRequest()
+        guard homeRequest == nil, !erased else { return }
+        let start = HomeRequest(update: .replace)
+        homeRequest = start
+        let request = start.id
+        defer { if homeRequest?.id == request { homeRequest = nil } }
         if let home {
             guard await acceptHome(home, request: request, refreshing: false) else { return }
             await synchronize()
@@ -394,6 +449,7 @@ final class BeachSession {
             if let cached = await cache.readHome() {
                 let current = await queue.overlay(cached)
                 guard currentHomeRequest(request) else { return }
+                homeSnapshot = cached
                 home = current
             }
             guard currentHomeRequest(request) else { return }
@@ -414,6 +470,8 @@ final class BeachSession {
                 homeStates[film.id] = homeStates[film.id]?.merging(film.state) ?? film.state
             }
         }
+        committedRecommendationOrder = batch.visible.recommendationOrder
+        homeSnapshot = batch.snapshot
         home = batch.visible
         if refreshing {
             homeError = nil
@@ -423,17 +481,49 @@ final class BeachSession {
         return currentHomeRequest(request)
     }
 
-    func refresh() async {
-        guard !loadingHome, !erased else { return }
-        loadingHome = true
-        defer { loadingHome = false }
-        let request = beginHomeRequest()
+    private func fetchHome(rotateRecommendations: Bool, afterRotation: Bool) async throws -> BeachHome {
+        let order: RecommendationOrder
+        if !rotateRecommendations, let committedRecommendationOrder {
+            order = committedRecommendationOrder
+        } else {
+            let previous = rotateRecommendations ? Set(home?.recommended.map(\.id) ?? []) : []
+            order = (home?.recommendationOrder ?? RecommendationOrder()).shuffled(excluding: previous)
+        }
+        let keeping = !rotateRecommendations && order == committedRecommendationOrder
+        // A deferred update may fetch newer history, but the server just chose this batch.
+        let serverBatch = afterRotation && keeping && client.emby == nil ? homeSnapshot?.recommended : nil
+        let ids = keeping && client.emby != nil ? home?.recommended.map(\.id) ?? [] : []
+        var fresh = try await client.home(order: order, preserving: ids, serverBatch: serverBatch)
+        // A transient /recommendations failure can leave only the unseeded legacy shelf.
+        if fresh.recommendationOrder == nil, let committedRecommendationOrder, let homeSnapshot {
+            fresh.recommendationOrder = committedRecommendationOrder
+            fresh.recommended = homeSnapshot.recommended
+        }
+        return fresh
+    }
+
+    func refresh(rotateRecommendations: Bool = false) async {
+        await loadHome(rotateRecommendations ? .pull : .refresh)
+    }
+
+    func replaceHome() async {
+        await loadHome(.replace)
+    }
+
+    private func loadHome(_ update: HomeUpdate, afterRotation: Bool = false) async {
+        await updateHome(update) { request in
+            await refreshHome(request: request, update: update, afterRotation: afterRotation)
+        }
+    }
+
+    private func refreshHome(request: UUID, update: HomeUpdate, afterRotation: Bool) async {
         let needsFirstPage = home == nil
-        if !needsFirstPage { await synchronize(refreshingHome: true) }
+        if update != .replace, !needsFirstPage { await synchronize(refreshingHome: true) }
         guard currentHomeRequest(request) else { return }
         do {
-            let fresh = try await client.home()
+            let fresh = try await fetchHome(rotateRecommendations: update == .pull, afterRotation: afterRotation)
             guard currentHomeRequest(request), await acceptHome(fresh, request: request, refreshing: true) else { return }
+            guard update != .replace else { return }
             if let store = client.emby, indexing == nil {
                 indexingEmby = true
                 indexing = Task { [weak self] in
@@ -456,9 +546,9 @@ final class BeachSession {
                 }
             }
         } catch {
-            if currentHomeRequest(request) { homeError = readableError(error) }
+            if update != .replace, currentHomeRequest(request) { homeError = readableError(error) }
         }
-        if needsFirstPage { await synchronize() }
+        if update != .replace, needsFirstPage { await synchronize() }
     }
 
     // The same title can be visible in several tabs or a pushed detail view.
@@ -585,7 +675,7 @@ final class BeachSession {
                 if case .feedback = change {
                     let hidden = edited.state.feedback == "dislike"
                     recommendationChange = RecommendationChange(id: edited.id, hidden: hidden)
-                    if hidden { home?.recommended.removeAll { $0.id == edited.id } }
+                    if hidden { await removeRecommendation(edited.id) }
                 }
                 personalRevision += 1
                 if case .progress = change {
@@ -604,10 +694,7 @@ final class BeachSession {
             if case .feedback = change {
                 let hidden = displayed(edited).state.feedback == "dislike"
                 recommendationChange = RecommendationChange(id: film.id, hidden: hidden)
-                if hidden {
-                    home?.recommended.removeAll { $0.id == film.id }
-                    if let home { await cache.writeHome(home) }
-                }
+                if hidden { await removeRecommendation(film.id) }
             }
         } catch { if !erased, !Task.isCancelled { notice = readableError(error) } }
     }
@@ -680,6 +767,12 @@ final class BeachSession {
                     current.recent = current.recent.map(applyingReceipt)
                     current.recommended = current.recommended.map(applyingReceipt)
                     home = current
+                    if var snapshot = homeSnapshot {
+                        snapshot.recent = snapshot.recent.map(applyingReceipt)
+                        snapshot.recommended = snapshot.recommended.map(applyingReceipt)
+                        snapshot.continuing = snapshot.continuing.map(applyingReceipt).filter { $0.state.resume != nil }
+                        homeSnapshot = snapshot
+                    }
                 }
                 for (id, state) in result.states {
                     states[id] = state
@@ -889,21 +982,14 @@ final class BeachSession {
         viewingRevision += 1
     }
 
-    private func replaceHome() async {
-        let request = beginHomeRequest()
-        guard !erased, let fresh = try? await client.home(), currentHomeRequest(request) else { return }
-        home = fresh
-        revision += 1
-        await cache.writeHome(fresh)
-    }
-
     func reindex() async {
         guard client.emby != nil else { return }
         indexing?.cancel()
         await indexing?.value
         indexing = nil
-        homeRequest = UUID()
+        homeRequest = nil
         home = nil
+        homeSnapshot = nil
         states.removeAll()
         corrections.removeAll()
         selections.removeAll()

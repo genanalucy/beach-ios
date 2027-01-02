@@ -499,7 +499,15 @@ actor EmbyStore {
     var cancelMediaRequests: [UUID: (isolated EmbyStore) -> Void] = [:]
     var searchText: [Int: String] = [:]
     var dailyRecommendationSeed: Int?
-    var ranking: (seed: Int, hidden: Bool, related: Int?, follows: [BeachFollow], exclude: Set<Int>,
+    // Keep only the displayed page per slot. The index owns the live cards and eligibility.
+    struct RecommendationShelf {
+        let row: HomeLayout.Row
+        let order: RecommendationOrder
+        let randomHero: Bool
+        let ids: [Int]
+    }
+    var recommendationShelves: [HomeLayout.Slot: RecommendationShelf] = [:]
+    var ranking: (seed: Int, hidden: Bool, related: Int?, follows: [BeachFollow], exclude: Set<Int>, preserved: [Int],
                   rows: [(Int,String)])?
     private var reconciled: Date?
     var reviews: [String:(Int,String?)] = [:]
@@ -630,6 +638,7 @@ actor EmbyStore {
         var seen = Set<String>()
         local.selected = libraries.filter { seen.insert($0.id).inserted }
         try saveLocal()
+        recommendationShelves.removeAll()
         generation += 1
         rebuild([])
         clearedPlayback.removeAll()

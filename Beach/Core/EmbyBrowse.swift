@@ -99,7 +99,7 @@ extension EmbyStore {
     }
 
     func suggestions(seed: Int, limit: Int, offset: Int, hidden: Bool = false, related: Film? = nil,
-                     exclude: Set<Int> = [], now: Date = Date()) -> LibraryPage {
+                     exclude: Set<Int> = [], preserving ids: [Int] = [], now: Date = Date()) -> LibraryPage {
         let rotate = related == nil && !hidden
         var effectiveSeed = seed
         if rotate && seed == 0 {
@@ -110,7 +110,7 @@ extension EmbyStore {
             effectiveSeed = dailyRecommendationSeed ?? seed
         }
         if let cached = ranking, cached.seed == effectiveSeed, cached.hidden == hidden, cached.related == related?.id,
-           local.personal.follows == cached.follows, cached.exclude == exclude {
+           local.personal.follows == cached.follows, cached.exclude == exclude, cached.preserved == ids {
             let page = cached.rows.dropFirst(offset).prefix(limit).compactMap { id, reason -> Film? in
                 guard var card = cards[id] else { return nil }
                 card.recommendationReason = reason
@@ -185,8 +185,8 @@ extension EmbyStore {
         // Preserve illustrated choices even when only a handful of actors are indexed.
         let sequence = result + deferred
         let illustrated = sequence.filter { $0.coverKey != nil } + sequence.filter { $0.coverKey == nil }
-        let sorted = rotate ? illustrated.demoting(exclude) : illustrated
-        self.ranking = (effectiveSeed, hidden, related?.id, local.personal.follows, exclude,
+        let sorted = rotate ? illustrated.demoting(exclude).preservingRecommendations(ids) : illustrated
+        self.ranking = (effectiveSeed, hidden, related?.id, local.personal.follows, exclude, ids,
                         sorted.map { ($0.id, $0.recommendationReason ?? "") })
         return LibraryPage(items: Array(sorted.dropFirst(offset).prefix(limit)), hasMore: offset+limit < sorted.count)
     }

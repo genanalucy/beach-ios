@@ -213,6 +213,18 @@ struct HomeLayout: Codable, Equatable {
     }
 }
 
+extension Array where Element == Film {
+    // Only IDs are stable. Recover the newest card and reason from the eligible
+    // ranking, then append unseen candidates in their original seeded order.
+    func preservingRecommendations(_ ids: [Int]) -> [Film] {
+        guard !ids.isEmpty else { return self }
+        let wanted = Set(ids)
+        var current = [Int: Film]()
+        for film in self where wanted.contains(film.id) { current[film.id] = film }
+        return ids.compactMap { current.removeValue(forKey: $0) } + filter { !wanted.contains($0.id) }
+    }
+}
+
 extension EmbyStore {
     // Filter the full local index before imposing the shelf limit. A merged
     // card may belong to more than one selected library.
@@ -227,7 +239,8 @@ extension EmbyStore {
         return CatalogPresentation.randomHero(matching, seed: seed)
     }
 
-    func homeFilms(_ row: HomeLayout.Row, seed: Int, exclude: Set<Int> = [], preview: Bool = false) throws -> [Film] {
+    func homeFilms(_ row: HomeLayout.Row, seed: Int, exclude: Set<Int> = [], preview: Bool = false,
+                   randomHero requestedRandomHero: Bool = false) throws -> [Film] {
         guard !erased, !Task.isCancelled else { throw CancellationError() }
         if row.usesLibrary && !selectedLibraries().contains(where: { $0.id == row.libraryID }) {
             throw BeachError("媒体库已不可用，请在编辑首页中重新选择。")
@@ -245,7 +258,30 @@ extension EmbyStore {
             groups[film.id]?.contains(where: { $0.library.id == row.libraryID }) == true
         } : films
         if row.source == .recommended {
-            return row.sort.recommendationPages(preview ? Array(matching.prefix(20)) : matching)
+            let randomHero = requestedRandomHero && preview && row.id == .hero
+            let order = RecommendationOrder(seed: seed, exclude: exclude)
+            let previous = recommendationShelves[row.id].flatMap {
+                $0.row == row && $0.randomHero == randomHero ? $0 : nil
+            }
+            let page: [Film]
+            let ranked: [Film]
+            if let previous, previous.order == order {
+                ranked = matching.preservingRecommendations(previous.ids)
+                page = Array(ranked.prefix(randomHero ? 8 : 20))
+            } else {
+                // A pull may exclude a different shelf's batch. Demote this row's
+                // previous cards too, after restricting the ranking to its library.
+                ranked = preview && !exclude.isEmpty ? matching.demoting(Set(previous?.ids ?? [])) : matching
+                let batch = Array(ranked.prefix(20))
+                page = randomHero ? CatalogPresentation.randomHero(batch, seed: seed) : row.sort.order(batch)
+            }
+            if preview {
+                try Task.checkCancellation()
+                recommendationShelves[row.id] = RecommendationShelf(row: row, order: order, randomHero: randomHero,
+                                                                    ids: page.map(\.id))
+                return page
+            }
+            return page + row.sort.recommendationPages(Array(ranked.dropFirst(page.count)))
         }
         return row.sort.order(matching)
     }

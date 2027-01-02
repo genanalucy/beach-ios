@@ -37,13 +37,15 @@ extension EmbyStore {
         let offset = max(0,Int(p["offset"] ?? "") ?? 0)
         let limit = Int(p["limit"] ?? "") ?? 60
         let seed = Int(p["seed"] ?? "") ?? 0
+        var exclude: Set<Int> { Set((p["exclude"] ?? "").split(separator: ",").compactMap { Int($0) }) }
+        var preserve: [Int] { (p["preserve"] ?? "").split(separator: ",").compactMap { Int($0) } }
         let q = p["q"] ?? ""
         let encode = JSONEncoder()
         switch action {
         case "home":
             try await hydrate()
             return try encode.encode(BeachHome(continuing: continuingFilms(), recent: Array(all.prefix(20)),
-                recommended: suggestions(seed: seed, limit: 20, offset: 0).items))
+                recommended: suggestions(seed: seed, limit: 20, offset: 0, exclude: exclude, preserving: preserve).items))
         case "library", "discover-films":
             return try encode.encode(browse(p,offset:offset,limit:limit))
         case "discover-facets": return try facets(p)
@@ -81,9 +83,8 @@ extension EmbyStore {
                 try saveLocal()
                 return try jsonObject(["id":id, "hidden":flag])
             }
-            let exclude = Set((p["exclude"] ?? "").split(separator: ",").compactMap { Int($0) })
             return try encode.encode(suggestions(seed: seed, limit: limit, offset: offset,
-                                               hidden: p["scope"] == "hidden", exclude: exclude))
+                                               hidden: p["scope"] == "hidden", exclude: exclude, preserving: preserve))
         case "personal":
             let history = viewed()
             return try encode.encode(PersonalSummary(history: history.count, unfinished:history.filter { $0.state.resume != nil }.count,

@@ -81,6 +81,14 @@ actor CatalogCache {
         prune(previous)
     }
 
+    // A sync receipt may already have promoted a confirmed resume point on disk.
+    func writeRecommendations(_ snapshot: BeachHome) {
+        var current = readHome() ?? snapshot
+        current.recommendationOrder = snapshot.recommendationOrder
+        current.recommended = snapshot.recommended
+        writeHome(current)
+    }
+
     func detail(id: Int) -> Film? {
         var films = recent()
         guard let index = films.firstIndex(where: { $0.id == id }) else { return nil }

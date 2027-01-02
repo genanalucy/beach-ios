@@ -213,14 +213,21 @@ extension Peach {
         return try await daily(route, body: encoder.encode(request))
     }
 
-    func home() async throws -> BeachHome {
-        let seed = Int.random(in: 1...1_000_000)
-        var result: BeachHome = try await daily("home", emby == nil ? [:] : ["seed": String(seed)])
+    func home(order: RecommendationOrder = RecommendationOrder(seed: Int.random(in: 1...1_000_000)),
+              preserving ids: [Int] = [], serverBatch: [Film]? = nil) async throws -> BeachHome {
+        var params = emby == nil ? [:] : ["seed": String(order.seed),
+                                          "exclude": order.exclude.sorted().map(String.init).joined(separator: ",")]
+        if emby != nil, !ids.isEmpty { params["preserve"] = ids.map(String.init).joined(separator: ",") }
+        var result: BeachHome = try await daily("home", params)
         if emby == nil {
             // Legacy Home is unseeded. Keep it usable if the separate endpoint is unavailable.
             do {
-                let page = try await recommendations(hidden: false, seed: seed, offset: 0)
-                result.recommended = page.items
+                if let serverBatch {
+                    result.recommended = serverBatch
+                } else {
+                    let page = try await recommendations(hidden: false, seed: order.seed, offset: 0, exclude: order.exclude)
+                    result.recommended = page.items
+                }
             } catch {
                 try Task.checkCancellation()
                 if error is CancellationError { throw error }
@@ -228,7 +235,7 @@ extension Peach {
                 return result
             }
         }
-        result.recommendationOrder = RecommendationOrder(seed: seed)
+        result.recommendationOrder = order
         return result
     }
 
@@ -263,9 +270,11 @@ extension Peach {
         return HistoryPage(items: rows, hasMore: true)
     }
 
-    func recommendations(hidden: Bool, seed: Int, offset: Int, exclude: Set<Int> = []) async throws -> LibraryPage {
+    func recommendations(hidden: Bool, seed: Int, offset: Int, exclude: Set<Int> = [],
+                         preserving ids: [Int] = []) async throws -> LibraryPage {
         var params = ["scope": hidden ? "hidden" : "all", "seed": String(seed),
                       "offset": String(offset), "limit": "20"]
+        if emby != nil, !hidden, !ids.isEmpty { params["preserve"] = ids.map(String.init).joined(separator: ",") }
         if !hidden && !exclude.isEmpty {
             if emby != nil {
                 params["exclude"] = exclude.sorted().map(String.init).joined(separator: ",")

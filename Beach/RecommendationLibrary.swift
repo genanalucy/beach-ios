@@ -70,8 +70,9 @@ struct RecommendationLibrary: View {
         defer { if loading == id { loading = nil } }
         let start = reset ? 0 : pages.offset
         do {
+            let keeping = session.home?.recommendationOrder == order ? session.home?.recommended.map(\.id) ?? [] : []
             let page = try await session.client.recommendations(hidden: hidden, seed: order.seed, offset: start,
-                                                                 exclude: order.exclude)
+                                                                 exclude: order.exclude, preserving: keeping)
             let rows = await session.queue.overlay(page.items)
             guard generation == pages.generation, loading == id, !Task.isCancelled else { return }
             pages.receive(LibraryPage(items: rows, hasMore: page.hasMore), reset: reset)

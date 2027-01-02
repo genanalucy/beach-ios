@@ -198,6 +198,10 @@ actor DailyQueue {
 
     func overlay(_ films: [Film]) -> [Film] { films.map(overlay) }
 
+    func prepareRecommendations(_ films: [Film]) -> (visible: [Film], snapshot: [Film]) {
+        (overlay(films), films.map(reconciled))
+    }
+
     func overlayHistory(_ rows: [HistoryItem], scope: String) -> [HistoryItem] {
         guard !invalidated else { return [] }
         return rows.compactMap { original in

@@ -62,7 +62,7 @@ private struct AccountCatalog: View {
         .onChange(of: heroMode) { _, mode in
             if mode == "random" { heroSeed = Int.random(in: 1...1_000_000) }
         }
-        .refreshable { await session.refresh() }
+        .refreshable { await session.refresh(rotateRecommendations: true) }
     }
 
     private var catalog: some View {
@@ -128,7 +128,8 @@ private struct AccountCatalog: View {
         switch row.id {
         case .hero:
             if let home = session.home {
-                HomeFilms(row: row, home: home, heroMode: heroMode, heroSeed: heroSeed,
+                HomeFilms(row: row, home: home, heroMode: heroMode,
+                          heroSeed: row.source == .recommended ? (home.recommendationSeed ?? 0) : heroSeed,
                           changing: changing, shuffle: shuffle, immersiveTop: immersiveHero)
                     .id(row)
             }
@@ -338,13 +339,16 @@ private struct HomeFilms: View {
         }
         do {
             let films: [Film]
+            let randomHero = row.id == .hero && heroMode == "random"
+            let randomRecommendations = randomHero && row.source == .recommended && session.client.emby != nil
             if let store = session.client.emby {
                 let libraries = await store.selectedLibraries()
                 let name = libraries.first { $0.id == row.libraryID }?.name
-                if row.id == .hero && heroMode == "random" {
+                if randomHero && !randomRecommendations {
                     films = try await store.randomHeroFilms(row, seed: heroSeed)
                 } else {
-                    films = try await store.homeFilms(row, seed: order.seed, exclude: order.exclude, preview: true)
+                    films = try await store.homeFilms(row, seed: order.seed, exclude: order.exclude,
+                                                      preview: true, randomHero: randomRecommendations)
                 }
                 guard isCurrent() else { return }
                 libraryName = name
@@ -359,7 +363,7 @@ private struct HomeFilms: View {
                 }
             }
             guard isCurrent() else { return }
-            let preview = row.id == .hero && heroMode == "random"
+            let preview = randomHero && !randomRecommendations
                 ? CatalogPresentation.randomHero(films, seed: heroSeed)
                 : row.preview(films)
             queried = (preview, key)
